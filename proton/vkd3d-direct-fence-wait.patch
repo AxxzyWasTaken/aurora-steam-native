@@ -1,8 +1,17 @@
 diff --git c/libs/vkd3d/command.c i/libs/vkd3d/command.c
-index b194188..fff7675 100644
+index b194188..17c312c 100644
 --- c/libs/vkd3d/command.c
 +++ i/libs/vkd3d/command.c
-@@ -871,6 +871,7 @@ static void d3d12_fence_destroy_vk_objects(struct d3d12_fence *fence)
+@@ -541,6 +541,8 @@ static void vkd3d_waiting_fence_signal_fence(struct vkd3d_fence_worker *worker,
+             ERR("Failed to signal D3D12 fence, hr %#x.\n", (int)hr);
+     }
+ 
++    if (complete)
++        vkd3d_atomic_uint32_decrement(&worker->pending_fence_callbacks, vkd3d_memory_order_release);
+     d3d12_fence_dec_ref(info->fence);
+ }
+ 
+@@ -871,6 +873,7 @@ static void d3d12_fence_destroy_vk_objects(struct d3d12_fence *fence)
      }
  
      vk_procs = &device->vk_procs;
@@ -10,7 +19,7 @@ index b194188..fff7675 100644
      VK_CALL(vkDestroySemaphore(device->vk_device, fence->timeline_semaphore, NULL));
      pthread_mutex_unlock(&fence->mutex);
  }
-@@ -964,7 +965,39 @@ static HRESULT vkd3d_waiting_event_signal(struct d3d12_device *device, struct vk
+@@ -964,7 +967,39 @@ static HRESULT vkd3d_waiting_event_signal(struct d3d12_device *device, struct vk
      return hr;
  }
  
@@ -51,7 +60,7 @@ index b194188..fff7675 100644
  {
      bool signal_null_event_cond = false;
      unsigned int i, j;
-@@ -978,7 +1011,10 @@ static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence,
+@@ -978,7 +1013,10 @@ static void d3d12_fence_signal_external_events_locked(struct d3d12_fence *fence,
              vkd3d_waiting_event_signal(fence->device, worker, current);
  
              if (!vkd3d_native_sync_handle_is_valid(current->handle))
@@ -62,7 +71,7 @@ index b194188..fff7675 100644
          }
          else
          {
-@@ -1172,8 +1208,9 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
+@@ -1172,8 +1210,9 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
          return hresult_from_errno(rc);
      }
  
@@ -73,7 +82,29 @@ index b194188..fff7675 100644
      d3d12_fence_update_wait_tickets_locked(fence);
      d3d12_fence_update_pending_value_locked_and_broadcast(fence);
      pthread_mutex_unlock(&fence->mutex);
-@@ -1228,6 +1265,16 @@ uint64_t d3d12_fence_register_pending_gpu_wait(struct d3d12_fence *fence, uint64
+@@ -1181,13 +1220,20 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
+ }
+ 
+ static uint64_t d3d12_fence_add_pending_signal_locked(struct d3d12_fence *fence, uint64_t virtual_value,
+-        const struct d3d12_command_queue *signalling_queue)
++        struct d3d12_command_queue *signalling_queue)
+ {
+     struct d3d12_fence_value *update;
+     vkd3d_array_reserve((void**)&fence->pending_updates, &fence->pending_updates_size,
+                         fence->pending_updates_count + 1, sizeof(*fence->pending_updates));
+ 
+     update = &fence->pending_updates[fence->pending_updates_count++];
++    /* A Vulkan timeline wait cannot observe a prior D3D12 signal or a
++     * cross-queue ordering callback which still runs on this logical worker.
++     * Snapshot eligibility before enqueueing this signal. Submission order
++     * serializes all producers of callbacks for this queue. Failed callbacks
++     * leave their count outstanding, so later signals stay on the worker. */
++    update->worker_ordered = vkd3d_atomic_uint32_increment(
++            &signalling_queue->fence_worker.pending_fence_callbacks, vkd3d_memory_order_acquire) == 1;
+     update->virtual_value = virtual_value;
+     update->update_count = ++fence->update_count;
+     update->vk_semaphore = signalling_queue->vkd3d_queue->submission_timeline;
+@@ -1228,6 +1274,16 @@ uint64_t d3d12_fence_register_pending_gpu_wait(struct d3d12_fence *fence, uint64
      return ticket;
  }
  
@@ -90,7 +121,7 @@ index b194188..fff7675 100644
  static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t update_count)
  {
      bool did_signal;
-@@ -1240,6 +1287,12 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
+@@ -1240,6 +1296,12 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
          return hresult_from_errno(rc);
      }
  
@@ -103,7 +134,7 @@ index b194188..fff7675 100644
      /* It's possible that we "jump" the signal update.
       * For well-ordered signals between queues, we queue up a signal ordering wait
       * to guarantee that update_count retires in expected order.
-@@ -1252,10 +1305,7 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
+@@ -1252,10 +1314,7 @@ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_
      {
          if (update_count == fence->pending_updates[i].update_count)
          {
@@ -115,7 +146,7 @@ index b194188..fff7675 100644
              did_signal = true;
              break;
          }
-@@ -1412,6 +1462,82 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(d3d12_fence_iface
+@@ -1412,6 +1471,82 @@ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(d3d12_fence_iface
      return completed_value;
  }
  
@@ -158,7 +189,7 @@ index b194188..fff7675 100644
 +        return;
 +    point = fence->pending_updates[oldest];
 +    completion_serial = fence->completion_serial;
-+    if (point.virtual_value < value)
++    if (!point.worker_ordered || point.virtual_value < value)
 +        return;
 +    if (!fence->direct_interrupt && FAILED(vkd3d_create_timeline_semaphore(fence->device, 0, false, &fence->direct_interrupt)))
 +        return;
@@ -198,7 +229,7 @@ index b194188..fff7675 100644
  static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct d3d12_fence *fence,
          enum vkd3d_waiting_event_type wait_type, UINT64 value, vkd3d_native_sync_handle handle, uint32_t *payload)
  {
-@@ -1464,6 +1590,8 @@ static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct
+@@ -1464,6 +1599,8 @@ static HRESULT d3d12_fence_set_native_sync_handle_on_completion_explicit(struct
      if (!vkd3d_native_sync_handle_is_valid(handle))
      {
          latch = false;
@@ -207,7 +238,7 @@ index b194188..fff7675 100644
          while (!latch)
              pthread_cond_wait(&fence->null_event_cond, &fence->mutex);
      }
-@@ -1847,7 +1975,7 @@ static void *vkd3d_shared_fence_worker_main(void *userdata)
+@@ -1847,7 +1984,7 @@ static void *vkd3d_shared_fence_worker_main(void *userdata)
          pthread_mutex_unlock(&fence->mutex);
  
          completed_value++;
@@ -216,11 +247,51 @@ index b194188..fff7675 100644
          if (vr != VK_SUCCESS && vr != VK_TIMEOUT)
          {
              ERR("Failed to wait for semaphore, error %d.\n", vr);
+@@ -24735,6 +24872,7 @@ static void vkd3d_waiting_fence_ensure_signal_order(
+         d3d12_fence_lock(fence);
+         d3d12_fence_wait_until_signal_is_complete_locked(fence, info->update_count);
+         d3d12_fence_unlock(fence);
++        vkd3d_atomic_uint32_decrement(&worker->pending_fence_callbacks, vkd3d_memory_order_release);
+     }
+ 
+     d3d12_fence_dec_ref(fence);
+@@ -24779,6 +24917,7 @@ static void d3d12_command_queue_push_fence_waits_to_worker(struct d3d12_command_
+         /* Consume the fence, we'll defer the decref. */
+         fence_wait->fence = NULL;
+ 
++        vkd3d_atomic_uint32_increment(&worker->pending_fence_callbacks, vkd3d_memory_order_relaxed);
+         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(worker, &fence_info, &cookie)))
+             ERR("Failed to enqueue timeline semaphore, hr %#x.\n", (int)hr);
+     }
+@@ -25008,6 +25147,7 @@ static void d3d12_command_queue_ensure_fence_signal_order(
+     order_info->update_count = update_count;
+     d3d12_fence_inc_ref(fence);
+ 
++    vkd3d_atomic_uint32_increment(&command_queue->fence_worker.pending_fence_callbacks, vkd3d_memory_order_relaxed);
+     if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, NULL)))
+         ERR("Failed to enqueue timeline semaphore, hr %#x.\n", (int)hr);
+ }
 diff --git c/libs/vkd3d/vkd3d_private.h i/libs/vkd3d/vkd3d_private.h
-index e63dc7b..2f45b75 100644
+index e63dc7b..8759868 100644
 --- c/libs/vkd3d/vkd3d_private.h
 +++ i/libs/vkd3d/vkd3d_private.h
-@@ -696,6 +696,11 @@ struct d3d12_fence
+@@ -298,6 +298,7 @@ struct vkd3d_fence_worker
+     pthread_cond_t cond;
+     bool should_exit;
+ 
++    uint32_t pending_fence_callbacks;
+     uint32_t enqueued_fence_count;
+     struct vkd3d_waiting_fence *enqueued_fences;
+     size_t enqueued_fences_size;
+@@ -630,6 +631,7 @@ void d3d_destruction_notifier_notify(struct d3d_destruction_notifier *notifier);
+ /* ID3D12Fence */
+ struct d3d12_fence_value
+ {
++    bool worker_ordered;
+     uint64_t virtual_value;
+     uint64_t update_count;
+     VkSemaphore vk_semaphore;
+@@ -696,6 +698,11 @@ struct d3d12_fence
  
      struct vkd3d_private_store private_store;
      struct d3d_destruction_notifier destruction_notifier;
