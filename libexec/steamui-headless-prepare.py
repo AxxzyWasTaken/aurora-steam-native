@@ -8,6 +8,10 @@ USER=['runuser','-u','user','--','env','XDG_RUNTIME_DIR=/run/user/1000','DBUS_SE
 # The native Vulkan driver's library: libvulkan_aurora.so (aurora-silicon/mesa#1927),
 # libvulkan_borealis.so / libvulkan_asahi.so on older Mesa builds.
 VULKAN=('libvulkan_aurora','libvulkan_borealis','libvulkan_asahi')
+KERNEL_ERROR_RE=re.compile(r'BUG:|WARNING:|Oops|Call Trace|\b(?:aurora|asahi|apple-dcp|drm)\b.*?(?:fault|error|timeout|failed)',re.I)
+def is_kernel_error(line):
+    msg=line.split('kernel:',1)[1] if 'kernel:' in line else line
+    return bool(KERNEL_ERROR_RE.search(msg))
 def command(argv,timeout=15):
     return subprocess.run(argv,check=True,capture_output=True,text=True,timeout=timeout).stdout.strip()
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -239,7 +243,7 @@ def execute(args,work=None):
         postcheck(receipt,'taint_unchanged',lambda:Path('/proc/sys/kernel/tainted').read_text()==before_taint)
         def kernel_check():
             journal=command(['journalctl','-k','--after-cursor='+cursor,'--no-pager']);log=evidence/'kernel.private.log';log.write_text(journal);log.chmod(0o600)
-            errors=[line for line in journal.splitlines() if re.search(r'BUG:|WARNING:|Oops|Call Trace|(?:aurora|asahi|apple-dcp|drm).*?(?:fault|error|timeout|failed)',line,re.I)]
+            errors=[line for line in journal.splitlines() if is_kernel_error(line)]
             receipt['matching_new_kernel_errors']=len(errors)
             return not errors
         postcheck(receipt,'kernel_errors_absent',kernel_check)
