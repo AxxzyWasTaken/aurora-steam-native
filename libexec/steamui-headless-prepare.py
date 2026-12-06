@@ -5,9 +5,9 @@ import argparse,hashlib,importlib.util,json,os,re,secrets,shlex,shutil,stat,stru
 from pathlib import Path
 BASE=Path('/var/tmp/steamui');KIT=BASE/'full-kit71h';UID=1000
 USER=['runuser','-u','user','--','env','XDG_RUNTIME_DIR=/run/user/1000','DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus']
-# The native Vulkan driver's library: libvulkan_borealis.so since aurora-silicon/mesa#591,
-# libvulkan_asahi.so on systems with an older Mesa.
-VULKAN=('libvulkan_borealis','libvulkan_asahi')
+# The native Vulkan driver's library: libvulkan_aurora.so (aurora-silicon/mesa#1927),
+# libvulkan_borealis.so / libvulkan_asahi.so on older Mesa builds.
+VULKAN=('libvulkan_aurora','libvulkan_borealis','libvulkan_asahi')
 def command(argv,timeout=15):
     return subprocess.run(argv,check=True,capture_output=True,text=True,timeout=timeout).stdout.strip()
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -239,7 +239,7 @@ def execute(args,work=None):
         postcheck(receipt,'taint_unchanged',lambda:Path('/proc/sys/kernel/tainted').read_text()==before_taint)
         def kernel_check():
             journal=command(['journalctl','-k','--after-cursor='+cursor,'--no-pager']);log=evidence/'kernel.private.log';log.write_text(journal);log.chmod(0o600)
-            errors=[line for line in journal.splitlines() if re.search(r'BUG:|WARNING:|Oops|Call Trace|(?:asahi|apple-dcp|drm).*?(?:fault|error|timeout|failed)',line,re.I)]
+            errors=[line for line in journal.splitlines() if re.search(r'BUG:|WARNING:|Oops|Call Trace|(?:aurora|asahi|apple-dcp|drm).*?(?:fault|error|timeout|failed)',line,re.I)]
             receipt['matching_new_kernel_errors']=len(errors)
             return not errors
         postcheck(receipt,'kernel_errors_absent',kernel_check)
