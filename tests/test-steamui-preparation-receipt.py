@@ -50,4 +50,9 @@ class Receipt(unittest.TestCase):
             receipt['cleanup_error']='retained';prepare.save_receipt(path,receipt)
             self.assertEqual(json.loads(path.read_text()),receipt)
             self.assertEqual(list(Path(directory).iterdir()),[path])
+    def test_kernel_error_match_ignores_hostname_prefix(self):
+        self.assertFalse(prepare.is_kernel_error('Dec 07 08:00:00 aurora-fedora kernel: iwlwifi 0000:01:00.0: failed to load optional config'))
+        self.assertTrue(prepare.is_kernel_error('Dec 07 08:00:00 aurora-fedora kernel: aurora 404000000.gpu: GPU fault'))
+        self.assertTrue(prepare.is_kernel_error('Dec 07 08:00:00 host kernel: asahi 404000000.gpu: GPU fault'))
+        self.assertTrue(prepare.is_kernel_error('Dec 07 08:00:00 host kernel: WARNING: CPU: 0 PID: 1'))
 if __name__=='__main__':unittest.main()
