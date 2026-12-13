@@ -147,7 +147,7 @@ diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
 index 38891eb..d7c0d3e 100644
 --- a/src/dxvk/dxvk_cmdlist.h
 +++ b/src/dxvk/dxvk_cmdlist.h
-@@ -233,9 +233,73 @@ namespace dxvk {
+@@ -233,9 +233,74 @@ namespace dxvk {
    };
  
  
@@ -162,9 +162,9 @@ index 38891eb..d7c0d3e 100644
 +   * the submission queue serializes.
 +   */
 +  class DxvkTrackingTimeline : public RcObject {
-+    // At most MaxNumQueuedCommandBuffers command lists are pending at once,
-+    // so an entry replaced by a later command list belongs to one that has
-+    // completed.
++    // Direct-mapped cache of recent submissions. Because splitCommands() can
++    // advance trackingId more than once inside a single command list, a slot
++    // replacement does not prove GPU completion and falls back conservatively.
 +    constexpr static size_t EntryCount = 2u * MaxNumQueuedCommandBuffers;
 +  public:
 +
@@ -176,7 +176,8 @@ index 38891eb..d7c0d3e 100644
 +     */
 +    void record(uint64_t trackingId, uint64_t value) {
 +      m_entries[trackingId % EntryCount] = { trackingId, value };
-+      m_lastValue = value;
++      if (value > m_lastValue)
++        m_lastValue = value;
 +    }
 +
 +    /**
@@ -184,21 +185,21 @@ index 38891eb..d7c0d3e 100644
 +     *
 +     * \param [in] trackingId Tracking ID of a command list
 +     *    submitted earlier than the one being submitted
-+     * \returns Graphics timeline value to wait for, or 0
-+     *    if the command list is known to have completed
++     * \returns Conservative graphics timeline value to wait for, or 0
++     *    if no graphics submission has been recorded yet
 +     */
 +    uint64_t lookup(uint64_t trackingId) const {
 +      const auto& entry = m_entries[trackingId % EntryCount];
 +
-+      if (entry.trackingId == trackingId)
++      // Exact hit returns the producer's timeline value. If a later command
++      // list replaced the slot (entry.trackingId > trackingId), its timeline
++      // value is monotonically >= the replaced producer's and stays a safe
++      // conservative wait without assuming GPU completion from ID distance.
++      if (entry.trackingId >= trackingId)
 +        return entry.value;
 +
-+      // A later command list replaced the entry
-+      if (entry.trackingId > trackingId)
-+        return 0u;
-+
-+      // Not recorded, which submission order rules out.
-+      // Wait for everything submitted so far.
++      // Not recorded in this slot (for example an intermediate splitCommands
++      // ID). Wait conservatively for everything submitted so far.
 +      return m_lastValue;
 +    }
 +
@@ -222,7 +223,7 @@ index 38891eb..d7c0d3e 100644
     * Stores a command buffer that a context can use to record Vulkan
     * commands. The command list shall also reference the resources
     * used by the recorded commands for automatic lifetime tracking.
-@@ -248,6 +312,17 @@ namespace dxvk {
+@@ -248,6 +313,17 @@ namespace dxvk {
      
      DxvkCommandList(DxvkDevice* device);
      ~DxvkCommandList();
@@ -240,7 +241,7 @@ index 38891eb..d7c0d3e 100644
      
      /**
       * \brief Submits command list
-@@ -1328,6 +1403,19 @@ namespace dxvk {
+@@ -1328,6 +1404,19 @@ namespace dxvk {
        m_trackingId = id;
      }
  
@@ -260,7 +261,7 @@ index 38891eb..d7c0d3e 100644
      void setDescriptorSyncHandle(sync::SyncPoint syncHandle) {
        m_descriptorSync = std::move(syncHandle);
      }
-@@ -1369,6 +1457,9 @@ namespace dxvk {
+@@ -1369,6 +1458,9 @@ namespace dxvk {
      PresenterSync             m_wsiSemaphores = { };
      uint64_t                  m_trackingId = 0u;
  
