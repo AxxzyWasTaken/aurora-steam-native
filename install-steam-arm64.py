@@ -25,9 +25,17 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 CDN = 'https://client-update.steamstatic.com/'
-MANIFEST = 'steam_client_publicbeta_linuxarm64'
+MANIFEST = 'steam_client_linuxarm64'
 NATIVE = ['steamrtarm64/steam', 'steamrtarm64/steamclient.so', 'steamrtarm64/steamwebhelper']
 HERE = Path(__file__).resolve().parent
+
+
+def manifest_for_beta(beta):
+    if not beta:
+        return MANIFEST
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', beta):
+        sys.exit(f'Invalid Steam beta channel name: {beta}')
+    return f'steam_client_{beta}_linuxarm64'
 
 
 def parse_manifest(text):
@@ -267,27 +275,29 @@ def install_file(src, dst, mode):
     dst.chmod(mode)
 
 
-def install_client(root, downloads, *, offline=False, manifest_path=None, manifest_sha256=None):
+def install_client(root, downloads, *, offline=False, manifest_path=None, manifest_sha256=None, beta=None):
     if root.exists() or root.is_symlink():
         sys.exit(f'{root} exists; refusing to overwrite an existing Steam installation')
+    manifest_name = manifest_for_beta(beta)
     if offline:
         manifest = offline_manifest(manifest_path, manifest_sha256)
         entries = offline_entries(manifest)
         with tempfile.TemporaryDirectory(prefix='aurora-steam-cache-') as directory:
             archives = [(entry, cached_archive(entry, downloads, Path(directory))) for entry in entries]
             try:
-                unpack_client(root, manifest, archives)
+                unpack_client(root, manifest, archives, manifest_name=manifest_name, beta=beta)
             except (OSError, zipfile.BadZipFile, UnicodeError) as error:
                 sys.exit(f'Invalid offline client archive: {error}')
     else:
         downloads.mkdir(parents=True, exist_ok=True)
-        manifest = urllib.request.urlopen(CDN + MANIFEST, timeout=60).read()
+        manifest = urllib.request.urlopen(CDN + manifest_name, timeout=60).read()
         entries = parse_manifest(manifest.decode())
         unpack_client(root, manifest, ((entry, fetch(entry, downloads, index, len(entries)))
-                                       for index, entry in enumerate(entries, 1)))
+                                       for index, entry in enumerate(entries, 1)),
+                      manifest_name=manifest_name, beta=beta)
 
 
-def unpack_client(root, manifest, archives):
+def unpack_client(root, manifest, archives, *, manifest_name=MANIFEST, beta=None):
     partial = root.with_name(root.name + '.partial')
     if partial.exists():
         shutil.rmtree(partial)
@@ -302,8 +312,9 @@ def unpack_client(root, manifest, archives):
             sys.exit(f'{name} is not an AArch64 ELF executable')
         path.chmod(path.stat().st_mode | 0o111)
     (partial / 'package').mkdir(exist_ok=True)
-    (partial / 'package/beta').write_text('publicbeta')
-    (partial / 'package' / MANIFEST).write_bytes(manifest)
+    if beta:
+        (partial / 'package/beta').write_text(beta)
+    (partial / 'package' / manifest_name).write_bytes(manifest)
     (partial / 'logs').mkdir(exist_ok=True)
     partial.rename(root)
 
@@ -347,6 +358,8 @@ def main(argv=None):
     parser.add_argument('--prefix', type=Path, default=home / '.local')
     parser.add_argument('--launcher-only', action='store_true',
                         help='keep the existing client (~/.steam/root) and only (re)install the launcher')
+    parser.add_argument('--beta', default=os.environ.get('AURORA_STEAM_BETA', '').strip() or None,
+                        help='opt in to a Valve client beta channel (e.g. publicbeta); default is stable linuxarm64')
     parser.add_argument('--offline-manifest', type=Path, help='use only this pinned local Valve manifest and complete archive cache; never fetch')
     parser.add_argument('--manifest-sha256', help='trusted SHA-256 of the exact local manifest, supplied independently of the cache')
     args = parser.parse_args(argv)
@@ -368,7 +381,7 @@ def main(argv=None):
         root = args.root.expanduser().absolute()
         install_client(root, args.downloads.expanduser(), offline=args.offline_manifest is not None,
                        manifest_path=args.offline_manifest.expanduser() if args.offline_manifest else None,
-                       manifest_sha256=args.manifest_sha256)
+                       manifest_sha256=args.manifest_sha256, beta=args.beta)
     install_launcher(root, prefix, home)
     print(f'Native ARM64 Steam in {root}; start it with {prefix}/bin/steam-native4k')
 

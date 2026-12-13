@@ -175,8 +175,21 @@ class OfflineInstallerTest(unittest.TestCase):
     def test_online_default_still_fetches_manifest_and_checks_cached_archive(self):
         with mock.patch.object(installer.urllib.request, 'urlopen', return_value=io.BytesIO(self.manifest.read_bytes())) as urlopen:
             installer.install_client(self.root, self.cache)
-        urlopen.assert_called_once_with(installer.CDN + installer.MANIFEST, timeout=60)
+        urlopen.assert_called_once_with(installer.CDN + 'steam_client_linuxarm64', timeout=60)
         self.assertTrue(self.root.exists())
+        self.assertFalse((self.root / 'package/beta').exists())
+
+    def test_beta_opt_in_selects_beta_manifest_and_writes_package_beta(self):
+        with mock.patch.object(installer.urllib.request, 'urlopen', return_value=io.BytesIO(self.manifest.read_bytes())) as urlopen:
+            installer.install_client(self.root, self.cache, beta='publicbeta')
+        urlopen.assert_called_once_with(installer.CDN + 'steam_client_publicbeta_linuxarm64', timeout=60)
+        self.assertEqual((self.root / 'package/beta').read_text(), 'publicbeta')
+        self.assertTrue((self.root / 'package/steam_client_publicbeta_linuxarm64').exists())
+
+    def test_invalid_beta_name_rejected(self):
+        with self.assertRaises(SystemExit):
+            installer.install_client(self.root, self.cache, beta='../evil')
+        self.assert_untouched()
 
     def test_cli_refuses_incomplete_or_launcher_only_offline_options(self):
         for arguments in [['--manifest-sha256', self.pin], ['--offline-manifest', str(self.manifest)],

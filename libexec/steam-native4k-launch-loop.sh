@@ -82,17 +82,32 @@ exec "$AURORA_USERPAGES_LAUNCHER" 4k /bin/bash -c '
  AURORA_RESTARTS=0
  AURORA_RESTART_LIMIT=${AURORA_STEAM_RESTART_LIMIT:-8}
  [[ "$AURORA_RESTART_LIMIT" =~ ^[0-9]+$ ]] || { echo "Invalid restart limit" >&2; exit 2; }
+ AURORA_BETA=${AURORA_STEAM_BETA:-}
+ if [ -n "$AURORA_BETA" ]; then
+  [[ "$AURORA_BETA" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid AURORA_STEAM_BETA: $AURORA_BETA" >&2; exit 2; }
+ fi
  while :; do
   [ "$(getconf PAGE_SIZE)" = 4096 ] || { echo "4K contract lost" >&2; exit 2; }
   AURORA_NATIVE_BINARY="$AURORA_STEAM_ROOT/steamrtarm64/steam"
   [ -x "$AURORA_NATIVE_BINARY" ] || { echo "Native Steam entry missing after update" >&2; exit 2; }
   python3 -c "import pathlib,struct,sys; d=pathlib.Path(sys.argv[1]).open(\"rb\").read(20); assert d[:4]==b\"\\x7fELF\" and d[4:6]==bytes([2,1]) and struct.unpack_from(\"<H\",d,18)[0]==183, \"Steam entry is not ELF64 little-endian AArch64\"" "$AURORA_NATIVE_BINARY"
+  if [ ! -r "$HOME/.steam/sdk64/steamclient.so" ]; then
+   printf "Warning: %s/.steam/sdk64/steamclient.so does not resolve; x86_64/FEX games need linux64/steamclient.so\n" "$HOME" >&2
+  fi
   printf "Aurora native Steam parent_pid=%s pages=4096 requested_restarts=%s\n" "$$" "$AURORA_RESTARTS" >&2
   sha256sum "$AURORA_NATIVE_BINARY" >&2
-  if aurora_client -beta publicbeta "$@"; then
-   AURORA_STATUS=0
+  if [ -n "$AURORA_BETA" ]; then
+   if aurora_client -beta "$AURORA_BETA" "$@"; then
+    AURORA_STATUS=0
+   else
+    AURORA_STATUS=$?
+   fi
   else
-   AURORA_STATUS=$?
+   if aurora_client "$@"; then
+    AURORA_STATUS=0
+   else
+    AURORA_STATUS=$?
+   fi
   fi
   printf "Aurora native Steam exit_status=%s requested_restarts=%s\n" "$AURORA_STATUS" "$AURORA_RESTARTS" >&2
   [ "$AURORA_STATUS" -eq 42 ] || exit "$AURORA_STATUS"
