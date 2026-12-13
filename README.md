@@ -24,19 +24,20 @@ Proton, FEX, games) a 4 KiB userspace page size.
 
     ./install-steam-arm64.py
 
-The installer downloads Valve's ARM64 public-beta client from Valve's CDN,
-checks every archive against the size and SHA-256 in Valve's manifest, unpacks
-it into `~/.local/share/Steam-ARM64`, and creates the usual `~/.steam/root`,
-`~/.steam/steam` and `~/.steam/sdkarm64` links. It refuses to overwrite an
-existing installation or a conflicting link. It also installs
-`steam-native4k`, its launch loop and a desktop entry under `~/.local`; the
-icon is copied from the freshly installed client.
+The installer downloads Valve's stable ARM64 client (`steam_client_linuxarm64`)
+from Valve's CDN (pass `--beta publicbeta` or set `AURORA_STEAM_BETA=publicbeta`
+to opt in to the public beta channel), checks every archive against the size and
+SHA-256 in Valve's manifest, unpacks it into `~/.local/share/Steam-ARM64`, and
+creates the usual `~/.steam/root`, `~/.steam/steam` and `~/.steam/sdkarm64`
+links. It refuses to overwrite an existing installation or a conflicting link.
+It also installs `steam-native4k`, its launch loop and a desktop entry under
+`~/.local`; the icon is copied from the freshly installed client.
 
 For an offline first-user installation, an operator can stage the exact Valve
 manifest and all archives in an image-owned cache. Supply the manifest hash
 from the reviewed image/package receipt, independently of the cache contents:
 
-    ./install-steam-arm64.py --offline-manifest /path/to/steam_client_publicbeta_linuxarm64 \
+    ./install-steam-arm64.py --offline-manifest /path/to/steam_client_linuxarm64 \
       --manifest-sha256 <trusted-64-character-sha256> --downloads /path/to/archives
 
 This route never fetches a manifest or an archive. It verifies the pinned
@@ -66,8 +67,9 @@ after a self-update.
 
     steam-native4k
 
-Diagnostics go to `~/.local/state/aurora-steam-native4k/console.log`. Stop the
-client with `steam -shutdown` (or the Steam menu) rather than killing it.
+Diagnostics go to `~/.local/state/aurora-steam-native4k/console.log`. Set
+`AURORA_STEAM_BETA=publicbeta` to opt in to the beta client channel at launch.
+Stop the client with `steam -shutdown` (or the Steam menu) rather than killing it.
 
 ## Proton
 

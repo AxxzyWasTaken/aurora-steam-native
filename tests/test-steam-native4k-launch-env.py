@@ -14,15 +14,20 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
-                 libpng=None, caller_preload=None):
+                 libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False, expect_rc=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
             steam.parent.mkdir(parents=True)
             report = root / "report"
-            # Stands in for the client: record the preload it starts with.
-            steam.write_text("#!/bin/sh\necho \"preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n")
+            # Stands in for the client: record the preload and args it starts with.
+            steam.write_text("#!/bin/sh\necho \"preload=${LD_PRELOAD-<unset>}\" >> \"$REPORT\"\n"
+                             "echo \"args=$*\" >> \"$REPORT\"\n")
             steam.chmod(0o755)
+            if sdk64_present:
+                sdk = root / ".steam/sdk64/steamclient.so"
+                sdk.parent.mkdir(parents=True)
+                sdk.write_bytes(b"fake")
             # Stands in for userpages: record what the loop exported, then run the restart
             # loop it was given (without the page-size argument), as userpages does.
             launcher = root / "userpages"
@@ -61,6 +66,8 @@ class LaunchEnvironment(unittest.TestCase):
                 env["LD_PRELOAD"] = caller_preload
             if caller_provider is not None:
                 env["STEAM_COMPAT_GRAPHICS_PROVIDER"] = caller_provider
+            if beta is not None:
+                env["AURORA_STEAM_BETA"] = beta
             if launcher_from_path:
                 # No caller choice: the loop must find `userpages` on PATH and export it itself.
                 bindir = root / "bin"; bindir.mkdir()
@@ -71,8 +78,10 @@ class LaunchEnvironment(unittest.TestCase):
                 if soft_nofile is not None:
                     hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
                     resource.setrlimit(resource.RLIMIT_NOFILE, (soft_nofile, hard))
-            subprocess.run([str(LOOP)], env=env, preexec_fn=limit, check=True, timeout=30)
-            values = dict(line.split("=", 1) for line in report.read_text().splitlines())
+            proc = subprocess.run([str(LOOP), *extra_args], env=env, preexec_fn=limit, timeout=30)
+            self.assertEqual(proc.returncode, expect_rc)
+            values = dict(line.split("=", 1) for line in report.read_text().splitlines()) if report.exists() else {}
+            values["_console_log"] = (root / "console.log").read_text() if (root / "console.log").exists() else ""
             return values, str(provider), str(root / "bin/userpages"), libpng
 
     def test_installed_aurora_provider_is_exported(self):
@@ -123,6 +132,24 @@ class LaunchEnvironment(unittest.TestCase):
     def test_missing_libpng_leaves_preload_alone(self):
         values, _, _, _ = self.run_loop(libpng="/nonexistent/libpng16.so.16", caller_preload="/opt/other.so")
         self.assertEqual(values["preload"], "/opt/other.so")
+
+    def test_default_channel_does_not_force_publicbeta(self):
+        values, _, _, _ = self.run_loop(extra_args=("-silent",))
+        self.assertEqual(values["args"], "-silent")
+
+    def test_opt_in_beta_passes_beta_flag(self):
+        values, _, _, _ = self.run_loop(beta="publicbeta", extra_args=("-silent",))
+        self.assertEqual(values["args"], "-beta publicbeta -silent")
+
+    def test_invalid_beta_name_is_rejected(self):
+        values, _, _, _ = self.run_loop(beta="bad channel!", expect_rc=2)
+        self.assertIn("Invalid AURORA_STEAM_BETA", values["_console_log"])
+
+    def test_missing_sdk64_logs_warning_and_present_sdk64_is_quiet(self):
+        missing, _, _, _ = self.run_loop(sdk64_present=False)
+        self.assertIn("sdk64/steamclient.so does not resolve", missing["_console_log"])
+        present, _, _, _ = self.run_loop(sdk64_present=True)
+        self.assertNotIn("sdk64/steamclient.so does not resolve", present["_console_log"])
 
 
 if __name__ == "__main__":
