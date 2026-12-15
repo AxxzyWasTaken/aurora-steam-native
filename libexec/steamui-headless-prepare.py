@@ -39,14 +39,82 @@ def startup_config(profile):
 
 class ProfileNotReady(RuntimeError):pass
 
-def broker_profile(profile,unit,token,sway_pid,guard):
-    candidate=profile.with_name('candidate.json')
-    fd=os.open(candidate,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+MAX_FRAME_BYTES=32*1024*1024
+
+def write_private_config(directory_fd,name,text,uid=UID,chown=os.fchown):
+    if '/' in name or name in ('','.','..'):raise RuntimeError('unexpected private config name')
+    fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory_fd)
     try:
+        os.fchmod(fd,0o600)
+        with os.fdopen(os.dup(fd),'w',encoding='utf-8') as out:
+            out.write(text);out.flush();os.fsync(out.fileno())
+        chown(fd,uid,uid)
+    finally:os.close(fd)
+
+def prepare_private_dir(private,config_text,uid=UID,chown=os.fchown,expected_owner=0):
+    os.mkdir(private,0o700)
+    directory=os.open(private,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        st=os.fstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=expected_owner or st.st_mode&0o077:
+            raise RuntimeError('private workspace metadata unsafe')
+        os.fchmod(directory,0o700)
+        write_private_config(directory,'sway.conf',config_text,uid=uid,chown=chown)
+        os.fsync(directory)
+        chown(directory,uid,uid)
+    finally:os.close(directory)
+    return private/'sway.conf'
+
+def read_private_file(private,name,uid=UID,max_bytes=MAX_FRAME_BYTES):
+    if '/' in name or name in ('','.','..'):raise RuntimeError('unexpected private file name')
+    directory=os.open(private,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    fd=None
+    try:
+        dir_st=os.fstat(directory)
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid!=uid or dir_st.st_mode&0o077:
+            raise RuntimeError('private directory metadata unsafe')
+        fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+        st=os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=uid or st.st_size>max_bytes:
+            raise RuntimeError('private file metadata unsafe')
+        with os.fdopen(os.dup(fd),'rb') as source:
+            data=source.read(max_bytes+1)
+        if len(data)>max_bytes:raise RuntimeError('private file exceeds size bound')
+        return data
+    finally:
+        try:
+            if fd is not None:os.close(fd)
+        finally:os.close(directory)
+
+def write_evidence_file(path,data):
+    directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    fd=None
+    try:
+        fd=os.open(path.name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=directory)
+        os.fchmod(fd,0o600)
+        raw=data.encode('utf-8') if isinstance(data,str) else data
+        with os.fdopen(os.dup(fd),'wb') as out:
+            out.write(raw);out.flush();os.fsync(out.fileno())
+        os.fsync(directory)
+    finally:
+        try:
+            if fd is not None:os.close(fd)
+        finally:os.close(directory)
+
+def broker_profile(profile,unit,token,sway_pid,guard):
+    cand_dir=os.open(profile.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    fd=None
+    try:
+        dir_st=os.fstat(cand_dir)
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid!=UID or dir_st.st_mode&0o077:raise RuntimeError('candidate directory unsafe')
+        fd=os.open('candidate.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=cand_dir)
         st=os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid!=UID or st.st_mode&0o077:raise RuntimeError('candidate metadata unsafe')
         with os.fdopen(os.dup(fd)) as source:j=json.load(source)
-    finally:os.close(fd)
+    finally:
+        try:
+            if fd is not None:os.close(fd)
+        finally:os.close(cand_dir)
     if j.get('AURORA_HEADLESS_UNIT')!=unit or j.get('AURORA_HEADLESS_TOKEN')!=token:raise RuntimeError('candidate token/unit mismatch')
     sway=guard.process(sway_pid);group=guard.unit_group(sway,unit)
     children=[]
@@ -143,11 +211,13 @@ def execute(args,work=None):
     if gate.reason(*values):raise RuntimeError('existing resource gate: '+gate.reason(*values))
     guard=module('guard',KIT/'session-guard.py')
     tag=secrets.token_hex(8);token=secrets.token_hex(32);unit='aurora-steamui-headless-'+tag+'.service';pattern='aurora-steamui-pattern-'+tag+'.service'
-    private=BASE/('headless-'+tag);private.mkdir(mode=0o700);os.chown(private,UID,UID)
-    evidence=Path('/var/tmp/aurora-headless-prep-'+tag);evidence.mkdir(mode=0o700)
-    profile=private/'env.json';config=private/'sway.conf'
-    config.write_text(startup_config(profile))
-    config.chmod(0o600);os.chown(config,UID,UID)
+    private=BASE/('headless-'+tag)
+    evidence=Path('/var/tmp/aurora-headless-prep-'+tag);os.mkdir(evidence,0o700)
+    ev_fd=os.open(evidence,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:os.fchmod(ev_fd,0o700)
+    finally:os.close(ev_fd)
+    profile=private/'env.json'
+    config=prepare_private_dir(private,startup_config(profile))
     env={'PATH':'/usr/bin:/bin','HOME':'/home/user','XDG_RUNTIME_DIR':'/run/user/1000','DBUS_SESSION_BUS_ADDRESS':'unix:path=/run/user/1000/bus','WLR_BACKENDS':'headless','WLR_HEADLESS_OUTPUTS':'1','WLR_RENDERER':'gles2','MESA_LOADER_DRIVER_OVERRIDE':'zink','GALLIUM_DRIVER':'zink','LIBGL_KOPPER_DISABLE':'true','WLR_XWAYLAND':'/usr/bin/Xwayland','AURORA_HEADLESS_TOKEN':token,'AURORA_HEADLESS_UNIT':unit}
     receipt={'unit':unit,'pattern_unit':pattern,'profile':str(profile),'evidence':str(evidence),'kit_sha256':args.kit_sha,'boot_id':args.boot_id,'resource_before':values,'qualification_scope':'owned isolated preparation/capture; no Steam/GPU conformance/physical display grade','pass':False,'normal_exit':False}
     started=False;identity=None;client=None;sender=None
@@ -170,7 +240,7 @@ def execute(args,work=None):
         if sender.returncode:raise RuntimeError('owned unit launch sender failed')
         deadline=time.monotonic()+12
         candidate=private/'candidate.json'
-        while not candidate.exists() and time.monotonic()<deadline:time.sleep(.1)
+        while not os.path.lexists(candidate) and time.monotonic()<deadline:time.sleep(.1)
         while True:
             state=unit_state()
             try:j=broker_profile(profile,unit,token,int(state['MainPID']),guard);break
@@ -186,10 +256,10 @@ def execute(args,work=None):
         gui={'PATH':'/usr/bin:/bin','HOME':'/home/user','XDG_RUNTIME_DIR':str(j['runtime_dir']),'DBUS_SESSION_BUS_ADDRESS':'unix:path=/run/user/1000/bus','GDK_BACKEND':'wayland'}
         gui.update({k:j[k] for k in ('DISPLAY','XAUTHORITY','WAYLAND_DISPLAY') if j.get(k)})
         args_env=['/usr/bin/env','-i',*[k+'='+v for k,v in gui.items()]]
-        log=(evidence/'pattern.private.log').open('x');os.chmod(log.name,0o600)
+        log_fd=os.open(evidence/'pattern.private.log',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600);os.fchmod(log_fd,0o600);log=os.fdopen(log_fd,'w')
         client=subprocess.Popen(USER+['systemd-run','--user','--unit='+pattern,'--collect','--wait','--pipe','-p','LimitCORE=0','-p','KillMode=process',*args_env,'/usr/bin/python3','-I','/var/tmp/aurora-output-gamma919.py','--connector','HEADLESS-1','--seconds','8','--pattern','moving'],stdout=log,stderr=log)
         time.sleep(2);guard.headless(profile)
-        png=evidence/'frame.png';command(USER+[*args_env,'/usr/bin/grim','-o','HEADLESS-1',str(private/'frame.png')]);data=(private/'frame.png').read_bytes();png.write_bytes(data);png.chmod(0o600)
+        png=evidence/'frame.png';command(USER+[*args_env,'/usr/bin/grim','-o','HEADLESS-1',str(private/'frame.png')]);data=read_private_file(private,'frame.png');write_evidence_file(png,data)
         if data[:8]!=b'\x89PNG\r\n\x1a\n' or struct.unpack('>II',data[16:24])!=(1920,1080):raise RuntimeError('capture dimensions/signature fail')
         rc=client.wait(timeout=15);log.close();receipt['pattern_rc']=rc;receipt['frame_sha256']=digest(png)
         if rc:raise RuntimeError('owned public test pattern failed')
@@ -242,7 +312,7 @@ def execute(args,work=None):
         postcheck(receipt,'physical_state_unchanged',lambda:display()==before_display)
         postcheck(receipt,'taint_unchanged',lambda:Path('/proc/sys/kernel/tainted').read_text()==before_taint)
         def kernel_check():
-            journal=command(['journalctl','-k','--after-cursor='+cursor,'--no-pager']);log=evidence/'kernel.private.log';log.write_text(journal);log.chmod(0o600)
+            journal=command(['journalctl','-k','--after-cursor='+cursor,'--no-pager']);write_evidence_file(evidence/'kernel.private.log',journal)
             errors=[line for line in journal.splitlines() if is_kernel_error(line)]
             receipt['matching_new_kernel_errors']=len(errors)
             return not errors
