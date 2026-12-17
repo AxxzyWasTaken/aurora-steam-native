@@ -31,13 +31,14 @@ These nine patches apply cleanly in order to vkd3d-proton commit `bfdb811c6d7ccd
 
 ## Applying and Building
 
-As with the other `proton/*.patch` files carried in this repository, these patches are applied during the external `aurora-proton` vkd3d-proton package build rather than built directly by `aurora-steam-native`:
+`aurora-steam-native` only carries these patches. It does not build or ship vkd3d-proton, and installing it does not change the vkd3d-proton a game uses.
 
-```sh
-git apply proton/vkd3d-borealis-readback-transfer-dst.patch
-```
+Which packages apply them:
 
-Apply the patch on top of the Borealis vkd3d-proton stack, then run the standard Meson cross-build for Wine/Proton using vkd3d-proton's `build-arm64x.txt` cross file and install `libs/d3d12core/d3d12core.dll` into `files/lib/wine/vkd3d-proton/aarch64-windows/d3d12core.dll`.
+- Aurora ARCH Linux ARM: `aurora-proton` 11.9-6 ([alarm-aurora#781](https://github.com/aurora-silicon/alarm-aurora/pull/781)) builds vkd3d-proton `bfdb811c`, GE-Proton11-9's own revision, with every `proton/vkd3d-*.patch` here. First-launch preparation installs the resulting ARM64X `d3d12.dll` and `d3d12core.dll` into `files/lib/wine/vkd3d-proton/aarch64-windows/`. Earlier `aurora-proton` releases did not.
+- Fedora, NixOS and Debian packages don't apply them yet, so D3D12 games there run GE-Proton's stock vkd3d-proton.
+
+To build by hand, apply the patches to vkd3d-proton `bfdb811c` with `patch -p1 -F0`, in the order `aurora-proton` lists them (its `_vkd3d_patches`). Run vkd3d-proton's Meson cross build with its `build-arm64x.txt` cross file, then install both `d3d12.dll` and `d3d12core.dll` into the tool's `files/lib/wine/vkd3d-proton/aarch64-windows/`. Proton copies that directory into each prefix's `system32` on every launch.
 
 Borealis-specific policies remain gated on the Borealis driver/policy and are disabled by `VKD3D_CONFIG=skip_driver_workarounds`. The `TRANSFER_DST`-only `READBACK` heap path is separately opt-in via `VKD3D_CONFIG=readback_no_bda`.
 
