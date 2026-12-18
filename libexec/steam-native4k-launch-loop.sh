@@ -26,6 +26,11 @@ AURORA_FEX_GRAPHICS_PROVIDER=${AURORA_FEX_GRAPHICS_PROVIDER:-/usr/share/guestos/
 if [ -z "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" ] && [ -r "$AURORA_FEX_GRAPHICS_PROVIDER" ]; then
  export STEAM_COMPAT_GRAPHICS_PROVIDER=$AURORA_FEX_GRAPHICS_PROVIDER
 fi
+# Steam's FEX compatibility tool template enables ProfileStats=1 for MangoHud
+# FEX counters, allocating per-thread SHM stats and instrumenting every FEX
+# game by default. Keep it off unless the caller opts in with FEX_PROFILESTATS=1,
+# matching proton/aurora-proton.
+export FEX_PROFILESTATS=${FEX_PROFILESTATS-0}
 # steamclient.so, steamui.so and the other client modules link a private libpng
 # 1.6.37 and export its symbols. Steam's bundled SDL3_image loads the host's
 # libpng16.so.16 for the client's PNG images, and calls inside that library then

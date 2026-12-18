@@ -78,6 +78,15 @@ Windows games run through an ARM64 Proton build (for example GE-Proton's
 Wine signal-handling fix that ARM64 Proton currently needs on CPUs that
 implement SME without SVE.
 
+## FEX Vulkan thunks
+
+For x86-64/i686 games or x86-64 Proton running under `SteamLinuxRuntime_4` with
+FEX, set the game's Steam Launch Options to `aurora-fex-vk %command%` to expose
+the host's native ARM64 Borealis Vulkan driver through `/run/interpreter-host`
+and enable FEX Vulkan thunks without modifying Valve's `FEX-Emu` files. See
+`docs/fex-vulkan-thunks.md` for details and `aurora-fex-vk --check` to inspect
+readiness.
+
 ## Aurora Play
 
 `aurora-play` (installed next to `steam-native4k`) is a small GTK 4 launcher

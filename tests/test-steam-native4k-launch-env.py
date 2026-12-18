@@ -14,7 +14,8 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
-                 libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False, expect_rc=0):
+                 libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False,
+                 fex_profilestats=None, expect_rc=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
@@ -33,6 +34,7 @@ class LaunchEnvironment(unittest.TestCase):
             launcher = root / "userpages"
             launcher.write_text("#!/bin/bash\n{ echo \"nofile=$(ulimit -Sn) $(ulimit -Hn)\";"
                                 " echo \"provider=${STEAM_COMPAT_GRAPHICS_PROVIDER-<unset>}\";"
+                                " echo \"fex_profilestats=${FEX_PROFILESTATS-<unset>}\";"
                                 " echo \"launcher=${AURORA_USERPAGES_LAUNCHER-<unset>}\";"
                                 " echo \"launcher_preload=${LD_PRELOAD-<unset>}\"; } > \"$REPORT\"\n"
                                 "shift\nexec \"$@\"\n")
@@ -68,6 +70,8 @@ class LaunchEnvironment(unittest.TestCase):
                 env["STEAM_COMPAT_GRAPHICS_PROVIDER"] = caller_provider
             if beta is not None:
                 env["AURORA_STEAM_BETA"] = beta
+            if fex_profilestats is not None:
+                env["FEX_PROFILESTATS"] = fex_profilestats
             if launcher_from_path:
                 # No caller choice: the loop must find `userpages` on PATH and export it itself.
                 bindir = root / "bin"; bindir.mkdir()
@@ -150,6 +154,12 @@ class LaunchEnvironment(unittest.TestCase):
         self.assertIn("sdk64/steamclient.so does not resolve", missing["_console_log"])
         present, _, _, _ = self.run_loop(sdk64_present=True)
         self.assertNotIn("sdk64/steamclient.so does not resolve", present["_console_log"])
+
+    def test_fex_profilestats_defaults_off_and_preserves_caller_override(self):
+        default_values, _, _, _ = self.run_loop()
+        self.assertEqual(default_values["fex_profilestats"], "0")
+        opt_in_values, _, _, _ = self.run_loop(fex_profilestats="1")
+        self.assertEqual(opt_in_values["fex_profilestats"], "1")
 
 
 if __name__ == "__main__":

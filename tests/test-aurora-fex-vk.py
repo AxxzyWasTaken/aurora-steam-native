@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Unit and CLI tests for bin/aurora-fex-vk (SLR4 native ARM64 Borealis Vulkan thunks)."""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+TOOL = Path(__file__).parents[1] / "bin/aurora-fex-vk"
+sys.dont_write_bytecode = True
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("aurora_fex_vk", str(TOOL))
+    spec = importlib.util.spec_from_loader("aurora_fex_vk", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+MOD = load_module()
+
+SAMPLE_EMULATOR = {
+    "emulator_v0": {
+        "argv": "./usr/bin/FEX",
+        "environment": {"FEX_PORTABLE": "1"},
+        "container_argv": "./usr/bin/FEX",
+        "container_environment": {"FEX_ROOTFS": ""},
+        "main_argv": "./FEXCompatTool",
+        "server_argv": "./usr/bin/FEXServerManager",
+        "emulated_architectures": ["x86_64-linux-gnu", "i386-linux-gnu"],
+        "required_architectures": ["aarch64-linux-gnu"],
+        "required_libraries": ["libc.so.6", "libstdc++.so.6"],
+    }
+}
+
+
+class FexVkTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.host_root = self.root / "host"
+        self.state_dir = self.root / "state"
+        self.fex_dir = self.root / "steam/steamapps/common/FEX-Emu"
+        self.fex_dir.mkdir(parents=True)
+        (self.fex_dir / "emulator.json").write_text(json.dumps(SAMPLE_EMULATOR, indent=2) + "\n")
+        (self.fex_dir / "fex-compat-tool").write_text("#!/bin/sh\n")
+        (self.fex_dir / "fex-compat-tool").chmod(0o755)
+
+    def install_host_icd(self, name="aurora", api_version="1.4.363", lib_path=None):
+        lib_path = lib_path or f"/usr/lib64/libvulkan_{name}.so"
+        icd_dir = self.host_root / "usr/share/vulkan/icd.d"
+        icd_dir.mkdir(parents=True, exist_ok=True)
+        icd_file = icd_dir / f"{name}_icd.aarch64.json"
+        icd_file.write_text(
+            json.dumps(
+                {
+                    "file_format_version": "1.0.1",
+                    "ICD": {
+                        "api_version": api_version,
+                        "library_arch": "64",
+                        "library_path": lib_path,
+                    },
+                }
+            )
+        )
+        target_lib = self.host_root / lib_path.lstrip("/")
+        target_lib.parent.mkdir(parents=True, exist_ok=True)
+        target_lib.write_bytes(b"fake-so")
+        if lib_path.startswith(("/lib64/", "/lib/")):
+            usr_lib = self.host_root / ("usr" + lib_path).lstrip("/")
+            usr_lib.parent.mkdir(parents=True, exist_ok=True)
+            usr_lib.write_bytes(b"fake-so")
+        return icd_file
+
+    def install_fex_thunks(self):
+        host_lib = self.fex_dir / "usr/lib/aarch64-linux-gnu/fex-emu/HostThunks/libvulkan-host.so"
+        guest_lib = self.fex_dir / "usr/share/fex-emu/GuestThunks/libvulkan-guest.so"
+        host_lib.parent.mkdir(parents=True, exist_ok=True)
+        guest_lib.parent.mkdir(parents=True, exist_ok=True)
+        host_lib.write_bytes(b"host-thunk")
+        guest_lib.write_bytes(b"guest-thunk")
+
+    def base_env(self, **extra):
+        env = {"AURORA_FEX_VK_STATE_DIR": str(self.state_dir)}
+        env.update(extra)
+        return env
+
+    def fex_cmd(self):
+        return [str(self.fex_dir / "fex-compat-tool"), "waitforexitandrun", "--", "/bin/true"]
+
+    def test_prefers_aurora_icd_over_asahi_icd(self):
+        self.install_host_icd("asahi", api_version="1.4.360")
+        aurora = self.install_host_icd("aurora", api_version="1.4.370")
+        icd_path, _, slr = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, aurora)
+        self.assertEqual(slr["ICD"]["library_path"], "/run/interpreter-host/usr/lib64/libvulkan_aurora.so")
+        self.assertEqual(slr["ICD"]["api_version"], "1.4.370")
+
+    def test_falls_back_to_asahi_icd_and_normalizes_lib64(self):
+        asahi = self.install_host_icd("asahi", api_version="1.4.363", lib_path="/lib64/libvulkan_asahi.so")
+        icd_path, _, slr = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, asahi)
+        self.assertEqual(slr["ICD"]["library_path"], "/run/interpreter-host/usr/lib64/libvulkan_asahi.so")
+
+    def test_derives_manifests_outside_fex_dir_and_enables_thunks(self):
+        self.install_host_icd("asahi")
+        self.install_fex_thunks()
+        orig_bytes = (self.fex_dir / "emulator.json").read_bytes()
+
+        env = self.base_env(
+            VK_INSTANCE_LAYERS="VK_LAYER_VALVE_rpo:VK_LAYER_USER_custom:VK_LAYER_VALVE_fdm_injection",
+            ENABLE_VK_LAYER_VALVE_steam_fossilize_1="1",
+            STEAM_COMPAT_FEX_CONFIG="TSOEnabled:1",
+        )
+        new_env, info = MOD.prepare_launch_env(self.fex_cmd(), env, host_root=self.host_root)
+
+        self.assertTrue(info["active"])
+        self.assertTrue(info["thunks_enabled"])
+        # Valve's FEX-Emu directory is never modified.
+        self.assertEqual((self.fex_dir / "emulator.json").read_bytes(), orig_bytes)
+        self.assertEqual(sorted(p.name for p in self.fex_dir.iterdir()), ["emulator.json", "fex-compat-tool", "usr"])
+
+        # Generated manifests live in private state dir with 0600 permissions.
+        slr_icd = Path(info["slr_icd"])
+        emu_json = Path(info["emulator_manifest"])
+        self.assertEqual(slr_icd.parent, self.state_dir)
+        self.assertEqual(emu_json.parent, self.state_dir)
+        self.assertEqual(stat.S_IMODE(slr_icd.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(emu_json.stat().st_mode), 0o600)
+
+        emu = json.loads(emu_json.read_text())["emulator_v0"]
+        self.assertEqual(emu["argv"], str(self.fex_dir / "usr/bin/FEX"))
+        self.assertEqual(emu["container_argv"], str(self.fex_dir / "usr/bin/FEX"))
+        self.assertEqual(emu["main_argv"], str(self.fex_dir / "FEXCompatTool"))
+        self.assertEqual(emu["server_argv"], str(self.fex_dir / "usr/bin/FEXServerManager"))
+        self.assertEqual(emu["container_environment"]["FEX_ROOTFS"], "")
+        vk_list = emu["container_environment"]["VK_DRIVER_FILES"].split(":")
+        self.assertEqual(vk_list[0], str(slr_icd))
+        for guest_icd in MOD.SLR_GUEST_ICDS:
+            self.assertIn(guest_icd, vk_list)
+        self.assertEqual(
+            emu["container_environment"]["VK_ICD_FILENAMES"],
+            emu["container_environment"]["VK_DRIVER_FILES"],
+        )
+
+        self.assertEqual(new_env["PRESSURE_VESSEL_EMULATOR"], str(emu_json))
+        self.assertIn(str(self.state_dir), new_env["PRESSURE_VESSEL_FILESYSTEMS_RO"].split(":"))
+        self.assertEqual(new_env["STEAM_COMPAT_FEX_CONFIG"], "TSOEnabled:1,ThunksDB_Vulkan:1")
+        self.assertEqual(new_env["FEX_PROFILESTATS"], "0")
+        self.assertEqual(new_env["VK_INSTANCE_LAYERS"], "VK_LAYER_USER_custom")
+        self.assertEqual(new_env["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"], "0")
+
+    def test_no_thunks_keeps_layers_and_does_not_enable_thunks(self):
+        self.install_host_icd("aurora")
+        self.install_fex_thunks()
+        env = self.base_env(
+            VK_INSTANCE_LAYERS="VK_LAYER_VALVE_rpo",
+            ENABLE_VK_LAYER_VALVE_steam_fossilize_1="1",
+            FEX_PROFILESTATS="1",
+        )
+        new_env, info = MOD.prepare_launch_env(
+            self.fex_cmd(), env, force_no_thunks=True, host_root=self.host_root
+        )
+        self.assertTrue(info["active"])
+        self.assertFalse(info["thunks_enabled"])
+        self.assertNotIn("STEAM_COMPAT_FEX_CONFIG", new_env)
+        self.assertEqual(new_env["VK_INSTANCE_LAYERS"], "VK_LAYER_VALVE_rpo")
+        self.assertEqual(new_env["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"], "1")
+        self.assertEqual(new_env["FEX_PROFILESTATS"], "1")
+
+    def test_respects_explicit_thunks_off_and_keep_layers_override(self):
+        self.install_host_icd("aurora")
+        self.install_fex_thunks()
+        env_off = self.base_env(STEAM_COMPAT_FEX_CONFIG="ThunksDB_Vulkan:0")
+        new_off, info_off = MOD.prepare_launch_env(self.fex_cmd(), env_off, host_root=self.host_root)
+        self.assertFalse(info_off["thunks_enabled"])
+        self.assertEqual(new_off["STEAM_COMPAT_FEX_CONFIG"], "ThunksDB_Vulkan:0")
+
+        env_keep = self.base_env(
+            AURORA_FEX_VK_KEEP_VALVE_LAYERS="1",
+            VK_INSTANCE_LAYERS="VK_LAYER_VALVE_rpo",
+            ENABLE_VK_LAYER_VALVE_steam_fossilize_1="1",
+        )
+        new_keep, info_keep = MOD.prepare_launch_env(self.fex_cmd(), env_keep, host_root=self.host_root)
+        self.assertTrue(info_keep["thunks_enabled"])
+        self.assertEqual(new_keep["VK_INSTANCE_LAYERS"], "VK_LAYER_VALVE_rpo")
+        self.assertEqual(new_keep["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"], "1")
+
+    def test_missing_fex_thunk_libs_leaves_thunks_off(self):
+        self.install_host_icd("aurora")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            new_env, info = MOD.prepare_launch_env(self.fex_cmd(), self.base_env(), host_root=self.host_root)
+        self.assertTrue(info["active"])
+        self.assertFalse(info["thunks_available"])
+        self.assertFalse(info["thunks_enabled"])
+        self.assertNotIn("STEAM_COMPAT_FEX_CONFIG", new_env)
+        self.assertIn("thunk libraries missing", err.getvalue())
+
+    def test_non_fex_command_passes_through_unchanged(self):
+        self.install_host_icd("aurora")
+        env = self.base_env(EXISTING="yes")
+        new_env, info = MOD.prepare_launch_env(
+            ["/usr/bin/aurora-proton", "waitforexitandrun", "game.exe"],
+            env,
+            host_root=self.host_root,
+        )
+        self.assertFalse(info["active"])
+        self.assertEqual(info["reason"], "no-fex-tool")
+        self.assertEqual(new_env, env)
+
+    def test_missing_host_icd_passes_through_with_warning(self):
+        self.install_fex_thunks()
+        env = self.base_env()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            new_env, info = MOD.prepare_launch_env(self.fex_cmd(), env, host_root=self.host_root)
+        self.assertFalse(info["active"])
+        self.assertEqual(info["reason"], "no-host-icd")
+        self.assertEqual(new_env, env)
+        self.assertIn("host Borealis Vulkan ICD not found", err.getvalue())
+
+    def test_aurora_provider_selected_when_unset(self):
+        self.install_host_icd("aurora")
+        self.install_fex_thunks()
+        provider_dir = self.root / "aurora-fex-mesa"
+        provider_dir.mkdir()
+        (provider_dir / ".aurora-mesa-commit").write_text("deadbeef\n")
+
+        env = self.base_env(AURORA_FEX_GRAPHICS_PROVIDER_DIR=str(provider_dir))
+        new_env, _ = MOD.prepare_launch_env(self.fex_cmd(), env, host_root=self.host_root)
+        self.assertEqual(new_env["PRESSURE_VESSEL_GRAPHICS_PROVIDER"], str(provider_dir))
+
+        (provider_dir / "graphics_provider.json").write_text("{}\n")
+        new_env2, _ = MOD.prepare_launch_env(self.fex_cmd(), env, host_root=self.host_root)
+        self.assertEqual(new_env2["STEAM_COMPAT_GRAPHICS_PROVIDER"], str(provider_dir / "graphics_provider.json"))
+        self.assertNotIn("PRESSURE_VESSEL_GRAPHICS_PROVIDER", new_env2)
+
+    def test_list_argv_and_existing_vk_entries_are_preserved(self):
+        src = {
+            "emulator_v0": {
+                "argv": ["./usr/bin/FEX", "--flag"],
+                "container_argv": ["/abs/FEX"],
+                "container_environment": {
+                    "FEX_ROOTFS": "",
+                    "VK_DRIVER_FILES": "/custom/extra.json",
+                },
+            }
+        }
+        derived = MOD.build_emulator_manifest(src, Path("/opt/fex"), Path("/state/slr.json"))
+        emu = derived["emulator_v0"]
+        self.assertEqual(emu["argv"], ["/opt/fex/usr/bin/FEX", "--flag"])
+        self.assertEqual(emu["container_argv"], ["/abs/FEX"])
+        vk = emu["container_environment"]["VK_DRIVER_FILES"].split(":")
+        self.assertEqual(vk[0], "/state/slr.json")
+        self.assertEqual(vk[-1], "/custom/extra.json")
+
+    def test_refuses_symlink_state_target(self):
+        self.state_dir.mkdir(mode=0o700)
+        victim = self.root / "victim.json"
+        victim.write_text("keep\n")
+        target = self.state_dir / "borealis_icd.aarch64.slr.json"
+        target.symlink_to(victim)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            MOD.write_json_atomic(target, {"hello": "world"})
+        self.assertEqual(victim.read_text(), "keep\n")
+
+    def test_cli_check_and_exec_end_to_end(self):
+        icd = self.install_host_icd("aurora")
+        self.install_fex_thunks()
+        report = self.root / "report.json"
+        fake_tool = self.fex_dir / "fex-compat-tool"
+        fake_tool.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"open({str(report)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'env': dict(os.environ)}}))\n"
+        )
+        fake_tool.chmod(0o755)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = MOD.run_check(
+                {"AURORA_FEX_VK_HOST_ICD": str(icd), "STEAM_COMPAT_TOOL_PATHS": str(self.fex_dir)},
+                host_root=self.host_root,
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("vulkan_thunks: available", out.getvalue())
+
+        # Subprocess exec test against host_root-free override using real path.
+        real_icd = self.root / "real_aurora_icd.json"
+        real_lib = Path("/usr/lib64/libvulkan_asahi.so")
+        if not real_lib.exists():
+            real_lib = Path("/usr/lib64/libvulkan_aurora.so")
+        if real_lib.exists():
+            real_icd.write_text(
+                json.dumps(
+                    {
+                        "file_format_version": "1.0.1",
+                        "ICD": {"api_version": "1.4.363", "library_arch": "64", "library_path": str(real_lib)},
+                    }
+                )
+            )
+            sub_env = {
+                "PATH": os.environ["PATH"],
+                "AURORA_FEX_VK_HOST_ICD": str(real_icd),
+                "AURORA_FEX_VK_STATE_DIR": str(self.state_dir),
+                "VK_INSTANCE_LAYERS": "VK_LAYER_VALVE_rpo",
+            }
+            proc = subprocess.run(
+                [str(TOOL), str(fake_tool), "waitforexitandrun", "--", "game"],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            recorded = json.loads(report.read_text())
+            self.assertEqual(recorded["argv"], ["waitforexitandrun", "--", "game"])
+            self.assertEqual(recorded["env"]["STEAM_COMPAT_FEX_CONFIG"], "ThunksDB_Vulkan:1")
+            self.assertEqual(recorded["env"]["FEX_PROFILESTATS"], "0")
+            self.assertEqual(recorded["env"]["VK_INSTANCE_LAYERS"], "")
+            self.assertEqual(recorded["env"]["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"], "0")
+            self.assertTrue(Path(recorded["env"]["PRESSURE_VESSEL_EMULATOR"]).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

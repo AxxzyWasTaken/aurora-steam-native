@@ -327,6 +327,7 @@ def install_launcher(root, prefix, home):
     # Steam looks for its launch wrapper through ~/.steam/sdkarm64.
     link_alias(steam_dir / 'sdkarm64', root / 'linuxarm64')
     install_file(HERE / 'bin/steam-native4k', prefix / 'bin/steam-native4k', 0o755)
+    install_file(HERE / 'bin/aurora-fex-vk', prefix / 'bin/aurora-fex-vk', 0o755)
     install_file(HERE / 'libexec/steam-native4k-launch-loop.sh',
                  prefix / 'libexec/steam-native4k-launch-loop.sh', 0o755)
     apps = prefix / 'share/applications'

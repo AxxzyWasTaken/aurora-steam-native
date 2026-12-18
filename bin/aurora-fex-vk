@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Aurora Silicon contributors
+"""Run FEX-emulated Steam games with native ARM64 Borealis Vulkan thunks inside SteamLinuxRuntime_4.
+
+SteamLinuxRuntime_4 mounts the host ARM64 /usr at /run/interpreter-host/usr for
+the emulator while populating /usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/
+with x86-64/i686 ICDs only. When FEX Vulkan thunks are enabled (ThunksDB_Vulkan:1),
+FEX's ARM64 libvulkan-host.so loads the host ARM64 Vulkan loader, which needs an
+aarch64 ICD pointing at /run/interpreter-host/usr/... in VK_DRIVER_FILES.
+
+This wrapper derives an update-safe emulator.json and aarch64 ICD manifest in
+user state outside Valve's FEX-Emu directory, passes them through
+PRESSURE_VESSEL_EMULATOR and PRESSURE_VESSEL_FILESYSTEMS_RO, and leaves
+non-thunked x86-64/i686 games and native ARM64 games unaffected.
+"""
+import copy
+import hashlib
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+HOST_ICD_CANDIDATES = (
+    "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+    "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+)
+SLR_GUEST_ICDS = (
+    "/usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/aurora_icd.x86_64.json",
+    "/usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/aurora_icd.i686.json",
+    "/usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/asahi_icd.x86_64.json",
+    "/usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/asahi_icd.i686.json",
+)
+VALVE_INCOMPATIBLE_LAYERS = frozenset({
+    "VK_LAYER_VALVE_rpo",
+    "VK_LAYER_VALVE_fdm_injection",
+})
+DEFAULT_AURORA_PROVIDER_DIR = "/usr/share/guestos/aurora-fex-mesa"
+MAX_JSON_BYTES = 1 << 20
+FEX_LAUNCHERS = frozenset({"fex-compat-tool", "FEXCompatTool"})
+
+
+def warn(message):
+    print(f"aurora-fex-vk: {message}", file=sys.stderr)
+
+
+def read_json_bounded(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{path}: must be a regular file")
+        data = stream.read(MAX_JSON_BYTES + 1)
+    if len(data) > MAX_JSON_BYTES:
+        raise ValueError(f"{path}: JSON file exceeds {MAX_JSON_BYTES} bytes")
+    obj = json.loads(data.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"{path}: top-level JSON value must be an object")
+    return obj
+
+
+def _host_path(host_root, posix_path):
+    return host_root / posix_path.lstrip("/")
+
+
+def load_host_icd(env, host_root=Path("/")):
+    """Locate the host ARM64 Borealis Vulkan ICD and build its SLR4 manifest."""
+    override = env.get("AURORA_FEX_VK_HOST_ICD", "").strip()
+    if override:
+        candidates = [Path(override)]
+    else:
+        candidates = [_host_path(host_root, p) for p in HOST_ICD_CANDIDATES]
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        data = read_json_bounded(candidate)
+        icd = data.get("ICD")
+        if not isinstance(icd, dict):
+            raise ValueError(f"{candidate}: missing ICD object")
+        library_path = icd.get("library_path")
+        if not isinstance(library_path, str) or not library_path.startswith("/"):
+            raise ValueError(f"{candidate}: ICD.library_path must be an absolute path")
+
+        normalized = os.path.normpath(library_path)
+        if normalized.startswith(("/lib64/", "/lib/")):
+            usr_variant = "/usr" + normalized
+            if _host_path(host_root, usr_variant).exists():
+                normalized = usr_variant
+        if not normalized.startswith("/usr/"):
+            raise ValueError(
+                f"{candidate}: ICD.library_path {library_path!r} is not under /usr"
+            )
+
+        host_lib = _host_path(host_root, normalized)
+        if not host_lib.exists():
+            continue
+
+        slr_icd_entry = {
+            "library_path": "/run/interpreter-host" + normalized,
+            "library_arch": str(icd.get("library_arch", "64")),
+        }
+        if icd.get("api_version"):
+            slr_icd_entry["api_version"] = str(icd["api_version"])
+        slr_manifest = {
+            "file_format_version": str(data.get("file_format_version", "1.0.1")),
+            "ICD": slr_icd_entry,
+        }
+        return candidate, host_lib, slr_manifest
+
+    return None
+
+
+def find_fex_tool(cmd, env, allow_default_search=False, home=None):
+    """Find the active FEX compatibility tool directory and its emulator.json."""
+    compat_emu = env.get("STEAM_COMPAT_EMULATOR", "").strip()
+    if compat_emu:
+        emu_path = Path(compat_emu)
+        if emu_path.is_file():
+            return emu_path.parent, emu_path
+
+    for arg in cmd:
+        if os.path.basename(arg) not in FEX_LAUNCHERS:
+            continue
+        arg_path = Path(arg)
+        for parent in (arg_path.parent, arg_path.resolve().parent):
+            emu_path = parent / "emulator.json"
+            if emu_path.is_file():
+                return parent, emu_path
+
+    tool_paths = env.get("STEAM_COMPAT_TOOL_PATHS", "")
+    for entry in tool_paths.split(os.pathsep):
+        if not entry:
+            continue
+        tool_dir = Path(entry)
+        emu_path = tool_dir / "emulator.json"
+        if emu_path.is_file() and any((tool_dir / name).exists() for name in FEX_LAUNCHERS):
+            return tool_dir, emu_path
+
+    if allow_default_search:
+        home_dir = home if home is not None else Path.home()
+        steam_root = Path(env.get("AURORA_STEAM_ROOT") or (home_dir / ".steam/root"))
+        defaults = (
+            steam_root / "steamapps/common/FEX-Emu",
+            Path("/usr/share/steam/compatibilitytools.d/fex-aurora"),
+        )
+        for tool_dir in defaults:
+            emu_path = tool_dir / "emulator.json"
+            if emu_path.is_file():
+                return tool_dir, emu_path
+
+    return None
+
+
+def fex_vulkan_thunks_available(fex_dir, env):
+    """Return True when both host and guest FEX Vulkan thunk libraries exist."""
+    host_dir = env.get("FEX_THUNKHOSTLIBS", "").strip()
+    guest_dir = env.get("FEX_THUNKGUESTLIBS", "").strip()
+    if not host_dir or not guest_dir:
+        template = fex_dir / "ConfigTemplate.json"
+        if template.is_file():
+            try:
+                cfg = read_json_bounded(template).get("Config", {})
+                if isinstance(cfg, dict):
+                    if not host_dir and isinstance(cfg.get("ThunkHostLibs"), str):
+                        host_dir = cfg["ThunkHostLibs"].replace("@FEX_COMPAT_TOOL@", str(fex_dir))
+                    if not guest_dir and isinstance(cfg.get("ThunkGuestLibs"), str):
+                        guest_dir = cfg["ThunkGuestLibs"].replace("@FEX_COMPAT_TOOL@", str(fex_dir))
+            except (OSError, ValueError):
+                pass
+    if not host_dir:
+        host_dir = str(fex_dir / "usr/lib/aarch64-linux-gnu/fex-emu/HostThunks")
+    if not guest_dir:
+        guest_dir = str(fex_dir / "usr/share/fex-emu/GuestThunks")
+    return (Path(host_dir) / "libvulkan-host.so").is_file() and (
+        Path(guest_dir) / "libvulkan-guest.so"
+    ).is_file()
+
+
+def _resolve_relative_argv(value, fex_dir):
+    def resolve_one(item):
+        if isinstance(item, str) and not os.path.isabs(item) and "/" in item:
+            return os.path.normpath(os.path.join(str(fex_dir), item))
+        return item
+
+    if isinstance(value, str):
+        return resolve_one(value)
+    if isinstance(value, list) and value:
+        return [resolve_one(value[0]), *value[1:]]
+    return value
+
+
+def _merge_colon_paths(*groups):
+    seen = set()
+    merged = []
+    for group in groups:
+        for item in group:
+            if item and item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return ":".join(merged)
+
+
+def build_emulator_manifest(source_manifest, fex_dir, slr_icd_path):
+    """Return a derived emulator_v0 manifest exposing the native ARM64 SLR4 ICD."""
+    if not isinstance(source_manifest.get("emulator_v0"), dict):
+        raise ValueError("emulator.json is missing an emulator_v0 object")
+    derived = copy.deepcopy(source_manifest)
+    emu = derived["emulator_v0"]
+
+    for key in ("argv", "container_argv", "main_argv", "server_argv"):
+        if key in emu:
+            emu[key] = _resolve_relative_argv(emu[key], fex_dir)
+
+    container_env = emu.get("container_environment")
+    if container_env is None:
+        container_env = {}
+        emu["container_environment"] = container_env
+    elif not isinstance(container_env, dict):
+        raise ValueError("emulator_v0.container_environment must be an object")
+
+    existing_vk = container_env.get("VK_DRIVER_FILES", "")
+    existing_entries = existing_vk.split(":") if isinstance(existing_vk, str) else []
+    vk_list = _merge_colon_paths([str(slr_icd_path)], SLR_GUEST_ICDS, existing_entries)
+    container_env["VK_DRIVER_FILES"] = vk_list
+    container_env["VK_ICD_FILENAMES"] = vk_list
+    return derived
+
+
+def ensure_state_dir(env, home=None):
+    override = env.get("AURORA_FEX_VK_STATE_DIR", "").strip()
+    if override:
+        state_dir = Path(override)
+    else:
+        home_dir = home if home is not None else Path.home()
+        xdg_state = env.get("XDG_STATE_HOME", "").strip()
+        base = Path(xdg_state) if xdg_state else (home_dir / ".local/state")
+        state_dir = base / "aurora-steam-native/fex-vk"
+
+    state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    st = os.lstat(state_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{state_dir}: state directory must be a real directory")
+    return state_dir
+
+
+def write_json_atomic(target, payload):
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{target}: refusing to overwrite symlink")
+        if stat.S_ISREG(st.st_mode) and target.read_bytes() == encoded:
+            return
+    except FileNotFoundError:
+        pass
+
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _append_fex_config(existing, setting):
+    existing = existing.strip()
+    if not existing:
+        return setting
+    return f"{existing},{setting}"
+
+
+def _strip_incompatible_layers(layers_value):
+    kept = [
+        layer
+        for layer in layers_value.split(":")
+        if layer and layer not in VALVE_INCOMPATIBLE_LAYERS
+    ]
+    return ":".join(kept)
+
+
+def prepare_launch_env(cmd, env, *, force_no_thunks=False, host_root=Path("/"), home=None):
+    """Build the environment for launching a FEX-emulated Steam command."""
+    out = dict(env)
+    fex_found = find_fex_tool(cmd, out, home=home)
+    if fex_found is None:
+        return out, {"active": False, "reason": "no-fex-tool"}
+    fex_dir, source_emu_path = fex_found
+
+    try:
+        icd_found = load_host_icd(out, host_root=host_root)
+    except (OSError, ValueError) as exc:
+        warn(f"invalid host Borealis Vulkan ICD ({exc}); continuing without Vulkan thunks")
+        return out, {"active": False, "reason": "invalid-host-icd"}
+    if icd_found is None:
+        warn("host Borealis Vulkan ICD not found; continuing without Vulkan thunks")
+        return out, {"active": False, "reason": "no-host-icd"}
+    host_icd_path, host_lib_path, slr_icd_manifest = icd_found
+
+    try:
+        source_manifest = read_json_bounded(source_emu_path)
+        state_dir = ensure_state_dir(out, home=home)
+        slr_icd_path = state_dir / "borealis_icd.aarch64.slr.json"
+        write_json_atomic(slr_icd_path, slr_icd_manifest)
+
+        key_hash = hashlib.sha256(
+            f"{fex_dir}\0{slr_icd_path}".encode("utf-8")
+        ).hexdigest()[:12]
+        derived_emu_path = state_dir / f"emulator-{key_hash}.json"
+        derived_manifest = build_emulator_manifest(source_manifest, fex_dir, slr_icd_path)
+        write_json_atomic(derived_emu_path, derived_manifest)
+    except (OSError, ValueError) as exc:
+        warn(f"could not prepare SLR4 Vulkan thunk manifests ({exc}); continuing unchanged")
+        return out, {"active": False, "reason": "manifest-error"}
+
+    if not out.get("PRESSURE_VESSEL_EMULATOR"):
+        out["PRESSURE_VESSEL_EMULATOR"] = str(derived_emu_path)
+
+    existing_ro = out.get("PRESSURE_VESSEL_FILESYSTEMS_RO", "")
+    out["PRESSURE_VESSEL_FILESYSTEMS_RO"] = _merge_colon_paths(
+        existing_ro.split(":") if existing_ro else [],
+        [str(state_dir)],
+    )
+
+    # Prefer Aurora's x86 Mesa guest provider if nothing chose a provider yet.
+    if not out.get("STEAM_COMPAT_GRAPHICS_PROVIDER") and not out.get("PRESSURE_VESSEL_GRAPHICS_PROVIDER"):
+        provider_dir = Path(
+            out.get("AURORA_FEX_GRAPHICS_PROVIDER_DIR") or DEFAULT_AURORA_PROVIDER_DIR
+        )
+        provider_json = provider_dir / "graphics_provider.json"
+        if provider_json.is_file():
+            out["STEAM_COMPAT_GRAPHICS_PROVIDER"] = str(provider_json)
+        elif (provider_dir / ".aurora-mesa-commit").is_file():
+            out["PRESSURE_VESSEL_GRAPHICS_PROVIDER"] = str(provider_dir)
+
+    out.setdefault("FEX_PROFILESTATS", "0")
+
+    fex_config = out.get("STEAM_COMPAT_FEX_CONFIG", "")
+    thunks_available = fex_vulkan_thunks_available(fex_dir, out)
+    if "ThunksDB_Vulkan:" in fex_config:
+        thunks_enabled = "ThunksDB_Vulkan:1" in fex_config
+    elif force_no_thunks or out.get("AURORA_FEX_VK_THUNKS") == "0":
+        thunks_enabled = False
+    elif thunks_available:
+        out["STEAM_COMPAT_FEX_CONFIG"] = _append_fex_config(fex_config, "ThunksDB_Vulkan:1")
+        thunks_enabled = True
+    else:
+        warn(f"FEX Vulkan thunk libraries missing under {fex_dir}; leaving Vulkan thunks off")
+        thunks_enabled = False
+
+    if thunks_enabled and out.get("AURORA_FEX_VK_KEEP_VALVE_LAYERS") != "1":
+        if "VK_INSTANCE_LAYERS" in out:
+            out["VK_INSTANCE_LAYERS"] = _strip_incompatible_layers(out["VK_INSTANCE_LAYERS"])
+        out["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"] = "0"
+
+    return out, {
+        "active": True,
+        "fex_dir": str(fex_dir),
+        "host_icd": str(host_icd_path),
+        "host_lib": str(host_lib_path),
+        "slr_icd": str(slr_icd_path),
+        "emulator_manifest": str(derived_emu_path),
+        "thunks_available": thunks_available,
+        "thunks_enabled": thunks_enabled,
+    }
+
+
+def usage():
+    print(
+        "Usage: aurora-fex-vk [--no-thunks] [--] COMMAND [ARGS...]\n"
+        "       aurora-fex-vk --check\n\n"
+        "Steam Launch Options example:\n"
+        "  aurora-fex-vk %command%\n\n"
+        "Options:\n"
+        "  --no-thunks  Expose the native ARM64 Borealis ICD in SteamLinuxRuntime_4\n"
+        "               without enabling ThunksDB_Vulkan:1.\n"
+        "  --check      Inspect host Borealis ICD and FEX thunk readiness.\n"
+        "  -h, --help   Show this help message.\n\n"
+        "Environment:\n"
+        "  AURORA_FEX_VK_THUNKS=0             Same as --no-thunks.\n"
+        "  AURORA_FEX_VK_KEEP_VALVE_LAYERS=1  Keep Valve x86/fossilize Vulkan layers.\n"
+        "  AURORA_FEX_VK_HOST_ICD=PATH        Override host ARM64 Borealis ICD JSON.\n"
+        "  AURORA_FEX_VK_STATE_DIR=DIR        Override generated manifest directory.\n"
+        "  FEX_PROFILESTATS=1                 Keep FEX per-thread SHM ProfileStats on."
+    )
+
+
+def run_check(env, host_root=Path("/"), home=None):
+    try:
+        icd_found = load_host_icd(env, host_root=host_root)
+    except (OSError, ValueError) as exc:
+        print(f"host_icd: error ({exc})", file=sys.stderr)
+        return 1
+    if icd_found is None:
+        print("host_icd: missing", file=sys.stderr)
+        return 1
+    host_icd_path, host_lib_path, slr_icd_manifest = icd_found
+    print(f"host_icd: {host_icd_path}")
+    print(f"host_lib: {host_lib_path}")
+    print(f"slr_lib: {slr_icd_manifest['ICD']['library_path']}")
+    fex_found = find_fex_tool([], env, allow_default_search=True, home=home)
+    if fex_found is None:
+        print("fex_tool: not found")
+        print("vulkan_thunks: unknown")
+        return 0
+    fex_dir, emu_path = fex_found
+    thunks_ok = fex_vulkan_thunks_available(fex_dir, env)
+    print(f"fex_tool: {fex_dir}")
+    print(f"emulator_json: {emu_path}")
+    print(f"vulkan_thunks: {'available' if thunks_ok else 'missing'}")
+    return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    force_no_thunks = False
+    check_mode = False
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help"):
+            usage()
+            return 0
+        if arg == "--no-thunks":
+            force_no_thunks = True
+            i += 1
+        elif arg == "--check":
+            check_mode = True
+            i += 1
+        elif arg == "--":
+            i += 1
+            break
+        else:
+            break
+
+    if check_mode:
+        return run_check(os.environ)
+
+    cmd = args[i:]
+    if not cmd:
+        usage()
+        return 2
+
+    new_env, _ = prepare_launch_env(cmd, os.environ, force_no_thunks=force_no_thunks)
+    os.execvpe(cmd[0], cmd, new_env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
