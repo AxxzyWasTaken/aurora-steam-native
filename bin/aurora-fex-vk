@@ -18,6 +18,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -39,7 +40,13 @@ VALVE_INCOMPATIBLE_LAYERS = frozenset({
 })
 DEFAULT_AURORA_PROVIDER_DIR = "/usr/share/guestos/aurora-fex-mesa"
 MAX_JSON_BYTES = 1 << 20
+MAX_VDF_BYTES = 1 << 20
+MAX_REG_BYTES = 32 << 20
 FEX_LAUNCHERS = frozenset({"fex-compat-tool", "FEXCompatTool"})
+EVALUATOR_VDF_RE = re.compile(r"^evaluatorscript_\d+\.vdf$", re.IGNORECASE)
+INSTALLDIR_PREFIX_RE = re.compile(r"^%INSTALLDIR%[\\/]+", re.IGNORECASE)
+UNEXPANDED_VAR_RE = re.compile(r"%[^%/\\]+%")
+REG_DWORD_RE = re.compile(r"^dword:([0-9a-f]{1,8})$")
 
 
 def warn(message):
@@ -285,6 +292,364 @@ def _strip_incompatible_layers(layers_value):
     return ":".join(kept)
 
 
+def _read_text_regular_bounded(path, max_bytes):
+    """Read a regular non-symlink file with a hard byte bound."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{path}: must be a regular file")
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path}: file exceeds {max_bytes} bytes")
+    return data.decode("utf-8", errors="replace")
+
+
+def _unescape_vdf(raw):
+    out = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt in ("\\", '"'):
+                out.append(nxt)
+            else:
+                out.append("\\")
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _tokenize_vdf_strict(text):
+    """Strictly tokenize Valve KeyValues (VDF), rejecting malformed input."""
+    tokens = []
+    i = 0
+    n = len(text)
+    if text.startswith("\ufeff"):
+        i = 1
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch in ("{", "}"):
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            start = i
+            while i < n:
+                if text[i] == "\\":
+                    if i + 1 >= n:
+                        raise ValueError("unterminated escape in VDF string")
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    tokens.append(("STR", _unescape_vdf(text[start:i])))
+                    i += 1
+                    break
+                i += 1
+            else:
+                raise ValueError("unterminated VDF string")
+            continue
+        raise ValueError(f"unexpected character {ch!r} in VDF")
+    return tokens
+
+
+def parse_vdf_strict(text):
+    """Parse a Valve VDF document strictly; raise ValueError on any syntax error."""
+    tokens = _tokenize_vdf_strict(text)
+    pos = [0]
+
+    def parse_object(nested):
+        obj = {}
+        seen_lower = set()
+        while pos[0] < len(tokens):
+            kind, val = tokens[pos[0]]
+            if kind == "}":
+                if not nested:
+                    raise ValueError("unexpected closing brace at top level")
+                pos[0] += 1
+                return obj
+            if kind != "STR":
+                raise ValueError(f"expected VDF key string, got {kind}")
+            key = val
+            pos[0] += 1
+            if pos[0] >= len(tokens):
+                raise ValueError(f"missing value for VDF key {key!r}")
+            vkind, vval = tokens[pos[0]]
+            if vkind == "{":
+                pos[0] += 1
+                parsed = parse_object(nested=True)
+            elif vkind == "STR":
+                pos[0] += 1
+                parsed = vval
+            else:
+                raise ValueError(f"unexpected token {vkind} for VDF key {key!r}")
+            kl = key.lower()
+            if kl in seen_lower:
+                raise ValueError(f"duplicate VDF key {key!r}")
+            seen_lower.add(kl)
+            obj[key] = parsed
+        if nested:
+            raise ValueError("unclosed VDF object brace")
+        return obj
+
+    result = parse_object(nested=False)
+    if pos[0] != len(tokens):
+        raise ValueError("trailing tokens in VDF")
+    return result
+
+
+def parse_system_reg_sections(reg_text):
+    """Extract Valve Steam Apps registry sections from Wine's system.reg."""
+    sections = {}
+    cur = None
+    for line in reg_text.splitlines():
+        if line.startswith("["):
+            end = line.find("]")
+            if end > 1:
+                hdr = line[1:end].replace("\\\\", "\\").lower()
+                if "valve\\steam\\apps\\" in hdr:
+                    cur = sections.setdefault(hdr, {})
+                else:
+                    cur = None
+            else:
+                cur = None
+        elif cur is not None and line.startswith('"'):
+            eq = line.find('"=' )
+            if eq > 1:
+                key = line[1:eq].replace("\\\\", "\\").replace('\\"', '"').lower()
+                val = line[eq + 2:].strip().lower()
+                cur[key] = val
+    return sections
+
+
+def _has_run_key_in_system_reg(reg_sections, key_path, step_name, min_version=1):
+    if min_version < 1:
+        return False
+    kp = key_path.replace("/", "\\").strip()
+    if not kp:
+        return False
+    upper = kp.upper()
+    for prefix in ("HKEY_LOCAL_MACHINE\\", "HKLM\\"):
+        if upper.startswith(prefix):
+            kp = kp[len(prefix):]
+            break
+    low = kp.lower()
+    candidates = [low]
+    if low.startswith("software\\wow6432node\\"):
+        candidates.append("software\\" + low[len("software\\wow6432node\\"):])
+    elif low.startswith("software\\"):
+        candidates.append("software\\wow6432node\\" + low[len("software\\"):])
+    target_val = step_name.lower()
+    for cand in candidates:
+        sec = reg_sections.get(cand)
+        if not sec:
+            continue
+        raw_val = sec.get(target_val, "")
+        match = REG_DWORD_RE.match(raw_val)
+        if match and int(match.group(1), 16) >= min_version:
+            return True
+    return False
+
+
+def _install_process_absent(proc1, install_path):
+    """Return True strictly when proc1 is explicitly anchored at %INSTALLDIR%,
+    has an explicit file extension, resolves safely inside install_path, and no
+    case-insensitive match exists on disk (matching Wine's path lookup). Any
+    bare/PATH-resolved executable, quoted/relative/extensionless path, symlink,
+    unreadable directory, or case-insensitive hit fails closed (False)."""
+    if not isinstance(proc1, str) or not proc1.strip():
+        return False
+    if not isinstance(install_path, str) or not install_path.strip():
+        return False
+    raw_proc = proc1.strip()
+    if '"' in raw_proc:
+        return False
+    prefix_match = INSTALLDIR_PREFIX_RE.match(raw_proc)
+    if not prefix_match:
+        return False
+
+    norm_install = os.path.normpath(install_path.replace("\\", "/"))
+    if not os.path.isabs(norm_install):
+        return False
+    try:
+        root_st = os.lstat(norm_install)
+    except OSError:
+        return False
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return False
+
+    raw_rel = raw_proc[prefix_match.end():].replace("\\", "/")
+    if not raw_rel or raw_rel.startswith("/") or ":" in raw_rel or UNEXPANDED_VAR_RE.search(raw_rel):
+        return False
+    components = [p for p in raw_rel.split("/") if p]
+    if not components or any(p in (".", "..") for p in components):
+        return False
+
+    # Fail closed on extensionless targets so implicit CreateProcess (.exe/.bat/.cmd/.com)
+    # lookups cannot falsely appear absent.
+    last_comp = components[-1]
+    dot = last_comp.rfind(".")
+    if dot <= 0 or dot == len(last_comp) - 1:
+        return False
+
+    full = os.path.normpath(os.path.join(norm_install, *components))
+    try:
+        if os.path.commonpath([norm_install, full]) != norm_install:
+            return False
+    except ValueError:
+        return False
+
+    def _walk_absent(cur_dir, idx):
+        try:
+            st = os.lstat(cur_dir)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        target_low = components[idx].lower()
+        try:
+            with os.scandir(cur_dir) as it:
+                matches = [entry for entry in it if entry.name.lower() == target_low]
+        except OSError:
+            return False
+        if not matches:
+            return True
+        if idx == len(components) - 1:
+            return False
+        for entry in matches:
+            try:
+                if entry.is_symlink():
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    if not _walk_absent(entry.path, idx + 1):
+                        return False
+            except OSError:
+                return False
+        return True
+
+    return _walk_absent(norm_install, 0)
+
+
+def can_skip_install_script(cmd, env):
+    """Return True strictly when argv invokes Steam's iscriptevaluator.exe and
+    every install step is provably already satisfied in system.reg or absent on disk.
+    Any unexpected, malformed, ambiguous, or symlinked input fails closed (False)."""
+    if (
+        env.get("AURORA_SKIP_SATISFIED_INSTALLSCRIPT") == "0"
+        or env.get("FEX_SKIP_SATISFIED_INSTALLSCRIPT") == "0"
+    ):
+        return False
+
+    eval_idx = -1
+    for idx, arg in enumerate(cmd):
+        base = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base == "iscriptevaluator.exe":
+            eval_idx = idx
+            break
+    if eval_idx < 0 or eval_idx + 1 >= len(cmd):
+        return False
+
+    vdf_rel = cmd[eval_idx + 1].replace("\\", "/")
+    vdf_base = vdf_rel.rsplit("/", 1)[-1]
+    if not EVALUATOR_VDF_RE.match(vdf_base):
+        return False
+
+    compat_data = env.get("STEAM_COMPAT_DATA_PATH", "").strip()
+    if not compat_data:
+        return False
+    reg_path = Path(compat_data) / "pfx" / "system.reg"
+
+    if os.path.isabs(vdf_rel):
+        vdf_path = Path(vdf_rel)
+    else:
+        steam_root = (
+            env.get("STEAM_COMPAT_CLIENT_INSTALL_PATH", "").strip()
+            or env.get("AURORA_STEAM_ROOT", "").strip()
+        )
+        if not steam_root:
+            return False
+        vdf_path = Path(steam_root) / vdf_rel
+
+    try:
+        vdf_text = _read_text_regular_bounded(vdf_path, MAX_VDF_BYTES)
+        reg_text = _read_text_regular_bounded(reg_path, MAX_REG_BYTES)
+        vdf = parse_vdf_strict(vdf_text)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+    ci_top = {k.lower(): v for k, v in vdf.items()}
+    root = ci_top.get("evaluatorscript")
+    if not isinstance(root, dict) or not root:
+        return False
+
+    reg_sections = parse_system_reg_sections(reg_text)
+
+    for entry in root.values():
+        if not isinstance(entry, dict):
+            return False
+        ci_entry = {k.lower(): v for k, v in entry.items()}
+        if ci_entry.get("mode") != "1":
+            return False
+        install_path = ci_entry.get("install_path", "")
+        script = ci_entry.get("compat_installscript")
+        if not isinstance(script, dict) or not script:
+            return False
+
+        saw_run_process = False
+        for sec_name, sec_val in script.items():
+            sl = sec_name.lower()
+            if sl == "run process on uninstall":
+                continue
+            if sl != "run process" or not isinstance(sec_val, dict) or not sec_val:
+                return False
+            saw_run_process = True
+            for step_name, step_cfg in sec_val.items():
+                if not isinstance(step_cfg, dict) or not step_cfg:
+                    return False
+                ci_cfg = {k.lower(): v for k, v in step_cfg.items()}
+                min_ver = 1
+                if "minimumhasrunkeyversion" in ci_cfg:
+                    raw_min = ci_cfg["minimumhasrunkeyversion"]
+                    if not isinstance(raw_min, str) or not raw_min.strip().isdigit():
+                        return False
+                    min_ver = int(raw_min.strip())
+                    if min_ver < 1:
+                        return False
+                has_run_key = ci_cfg.get("hasrunkey")
+                if isinstance(has_run_key, str) and has_run_key.strip():
+                    if _has_run_key_in_system_reg(reg_sections, has_run_key, step_name, min_version=min_ver):
+                        continue
+                if any(
+                    k != "process 1" and (k == "process" or k.startswith("process "))
+                    for k in ci_cfg
+                ):
+                    return False
+                proc1 = ci_cfg.get("process 1")
+                if _install_process_absent(proc1, install_path):
+                    continue
+                return False
+        if not saw_run_process:
+            return False
+
+    return True
+
+
 def _merge_vkd3d_config(env):
     """Ensure force_host_cached in VKD3D_CONFIG on Apple Silicon UMA unless opted out."""
     if env.get("AURORA_VKD3D_FORCE_HOST_CACHED") == "0":
@@ -410,6 +775,8 @@ def usage():
         "  AURORA_FEX_VK_HOST_ICD=PATH        Override host ARM64 Borealis ICD JSON.\n"
         "  AURORA_FEX_VK_STATE_DIR=DIR        Override generated manifest directory.\n"
         "  AURORA_VKD3D_FORCE_HOST_CACHED=0   Do not add force_host_cached to VKD3D_CONFIG.\n"
+        "  AURORA_SKIP_SATISFIED_INSTALLSCRIPT=0\n"
+        "  FEX_SKIP_SATISFIED_INSTALLSCRIPT=0 Disable skipping satisfied iscriptevaluator.exe.\n"
         "  MESA_VK_WSI_PRESENT_MODE=MODE      Override default mailbox WSI present mode.\n"
         "  FEX_PROFILESTATS=1                 Keep FEX per-thread SHM ProfileStats on."
     )
@@ -471,6 +838,9 @@ def main(argv=None):
     if not cmd:
         usage()
         return 2
+
+    if can_skip_install_script(cmd, os.environ):
+        return 0
 
     new_env, _ = prepare_launch_env(cmd, os.environ, force_no_thunks=force_no_thunks)
     os.execvpe(cmd[0], cmd, new_env)

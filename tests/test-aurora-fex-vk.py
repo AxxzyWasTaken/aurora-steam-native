@@ -368,5 +368,291 @@ class FexVkTest(unittest.TestCase):
             self.assertTrue(Path(recorded["env"]["PRESSURE_VESSEL_EMULATOR"]).is_file())
 
 
+class InstallScriptSkipTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.steam_root = self.root / "steam"
+        self.compat_data = self.root / "compatdata/999999"
+        self.install_dir = self.root / "game"
+        (self.steam_root / "legacycompat").mkdir(parents=True)
+        (self.compat_data / "pfx").mkdir(parents=True)
+        self.install_dir.mkdir(parents=True)
+        self.vdf_rel = "legacycompat\\evaluatorscript_999999.vdf"
+        self.vdf_path = self.steam_root / "legacycompat/evaluatorscript_999999.vdf"
+        self.reg_path = self.compat_data / "pfx/system.reg"
+        self.env = {
+            "STEAM_COMPAT_DATA_PATH": str(self.compat_data),
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(self.steam_root),
+        }
+        self.cmd = [
+            "/opt/fex/fex-compat-tool",
+            "run",
+            "--",
+            "/opt/proton/proton",
+            "run",
+            "Z:\\steam\\legacycompat\\iscriptevaluator.exe",
+            self.vdf_rel,
+        ]
+
+    def write_vdf(self, text):
+        self.vdf_path.write_text(text)
+
+    def write_reg(self, text):
+        self.reg_path.write_text(text)
+
+    def sample_vdf(self, *, mode="1", extra_sections="", steps=None):
+        if steps is None:
+            steps = (
+                '                "VCRedist"\n'
+                '                {\n'
+                '                    "process 1" "%INSTALLDIR%\\\\redist\\\\vc_redist.x64.exe"\n'
+                '                    "hasrunkey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999"\n'
+                '                }\n'
+            )
+        install_str = str(self.install_dir).replace("\\", "\\\\")
+        return (
+            '"evaluatorscript"\n'
+            '{\n'
+            '    "0"\n'
+            '    {\n'
+            f'        "mode" "{mode}"\n'
+            f'        "install_path" "{install_str}"\n'
+            '        "compat_installscript"\n'
+            '        {\n'
+            '            "run process"\n'
+            '            {\n'
+            f'{steps}'
+            '            }\n'
+            '            "run process on uninstall"\n'
+            '            {\n'
+            '                "Cleanup"\n'
+            '                {\n'
+            '                    "process 1" "%INSTALLDIR%\\\\cleanup.exe"\n'
+            '                }\n'
+            '            }\n'
+            f'{extra_sections}'
+            '        }\n'
+            '    }\n'
+            '}\n'
+        )
+
+    def test_satisfied_script_skips(self):
+        self.write_vdf(self.sample_vdf())
+        self.write_reg(
+            'WINE REGISTRY Version 2\n'
+            '[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999] 1700000000\n'
+            '#time=1da000000000000\n'
+            '"VCRedist"=dword:00000001\n'
+        )
+        self.assertTrue(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_wow6432node_registry_match_skips(self):
+        self.write_vdf(self.sample_vdf())
+        self.write_reg(
+            '[Software\\\\Wow6432Node\\\\Valve\\\\Steam\\\\Apps\\\\999999] 1700000000\n'
+            '"vcredist"=dword:00000001\n'
+        )
+        self.assertTrue(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_missing_hasrunkey_with_existing_binary_fails_closed(self):
+        binary = self.install_dir / "redist/vc_redist.x64.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        self.write_vdf(self.sample_vdf())
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_case_mismatched_existing_binary_fails_closed(self):
+        binary = self.install_dir / "redist/vc_redist.x64.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        step = (
+            '                "VCRedist"\n'
+            '                {\n'
+            '                    "process 1" "%INSTALLDIR%\\\\Redist\\\\VC_Redist.X64.EXE"\n'
+            '                    "hasrunkey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999"\n'
+            '                }\n'
+        )
+        self.write_vdf(self.sample_vdf(steps=step))
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_minimumhasrunkeyversion_enforced(self):
+        binary = self.install_dir / "redist/vc_redist.x64.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        step = (
+            '                "VCRedist"\n'
+            '                {\n'
+            '                    "process 1" "%INSTALLDIR%\\\\redist\\\\vc_redist.x64.exe"\n'
+            '                    "hasrunkey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999"\n'
+            '                    "MinimumHasRunKeyVersion" "2"\n'
+            '                }\n'
+        )
+        self.write_vdf(self.sample_vdf(steps=step))
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000002\n')
+        self.assertTrue(MOD.can_skip_install_script(self.cmd, self.env))
+
+        bad_ver_step = step.replace('"2"', '"abc"')
+        self.write_vdf(self.sample_vdf(steps=bad_ver_step))
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_extra_process_2_key_fails_closed_when_hasrunkey_unsatisfied(self):
+        step = (
+            '                "MultiStep"\n'
+            '                {\n'
+            '                    "process 1" "%INSTALLDIR%\\\\redist\\\\missing1.exe"\n'
+            '                    "process 2" "%INSTALLDIR%\\\\redist\\\\missing2.exe"\n'
+            '                    "hasrunkey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999"\n'
+            '                }\n'
+        )
+        self.write_vdf(self.sample_vdf(steps=step))
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_hasrunkey_zero_with_existing_binary_fails_closed(self):
+        binary = self.install_dir / "redist/vc_redist.x64.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        self.write_vdf(self.sample_vdf())
+        self.write_reg(
+            '[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n'
+            '"VCRedist"=dword:00000000\n'
+        )
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_missing_hasrunkey_with_absent_binary_skips(self):
+        self.write_vdf(self.sample_vdf())
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertTrue(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_missing_install_dir_fails_closed_when_hasrunkey_missing(self):
+        self.install_dir.rmdir()
+        self.write_vdf(self.sample_vdf())
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_uninstall_and_non_install_modes_fail_closed(self):
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        for mode in ("0", "2", "uninstall", ""):
+            with self.subTest(mode=mode):
+                self.write_vdf(self.sample_vdf(mode=mode))
+                self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_unknown_section_and_empty_or_missing_run_process_fail_closed(self):
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        self.write_vdf(self.sample_vdf(extra_sections='            "registry" { "k" "v" }\n'))
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+        self.write_vdf(self.sample_vdf(steps=""))
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+        no_proc1 = '                "Step" { "hasrunkey" "HKLM\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999" }\n'
+        self.write_vdf(self.sample_vdf(steps=no_proc1))
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_malformed_vdf_and_unsafe_paths_fail_closed(self):
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        for bad_vdf in (
+            '"evaluatorscript" { "0" { "mode" "1" ',
+            '"evaluatorscript" { "0" { } } }',
+            '"evaluatorscript" { unquoted "1" }',
+            '"evaluatorscript" { "0" { "mode" "1" "mode" "1" } }',
+            "",
+        ):
+            with self.subTest(bad_vdf=bad_vdf[:24]):
+                self.write_vdf(bad_vdf)
+                self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+        for unsafe_proc in (
+            "..\\outside.exe",
+            "C:\\Windows\\setup.exe",
+            "%WINDIR%\\setup.exe",
+            "msiexec.exe",
+            "cmd.exe",
+            "regsvr32.exe",
+            "redist\\setup.exe",
+            '\\"%INSTALLDIR%\\\\redist\\\\setup.exe\\"',
+        ):
+            with self.subTest(unsafe_proc=unsafe_proc):
+                step = f'                "Bad" {{ "process 1" "{unsafe_proc}" }}\n'
+                self.write_vdf(self.sample_vdf(steps=step))
+                self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_quoted_and_extensionless_installdir_paths_fail_closed(self):
+        binary = self.install_dir / "redist/setup.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"MZ")
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        for proc1 in (
+            '\\"%INSTALLDIR%\\\\redist\\\\setup.exe\\"',
+            "%INSTALLDIR%\\\\redist\\\\setup",
+            "%INSTALLDIR%\\\\redist\\\\missing_no_ext",
+            "%INSTALLDIR%\\\\redist\\\\setup.",
+        ):
+            with self.subTest(proc1=proc1):
+                step = (
+                    '                "Step"\n'
+                    '                {\n'
+                    f'                    "process 1" "{proc1}"\n'
+                    '                    "hasrunkey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\999999"\n'
+                    '                }\n'
+                )
+                self.write_vdf(self.sample_vdf(steps=step))
+                self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_deeply_nested_vdf_fails_closed_without_recursion_crash(self):
+        depth = sys.getrecursionlimit() + 200
+        deep_vdf = ('"a" { ' * depth) + ('} ' * depth)
+        self.write_vdf(deep_vdf)
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_symlinked_vdf_or_system_reg_fails_closed(self):
+        real_vdf = self.root / "real.vdf"
+        real_vdf.write_text(self.sample_vdf())
+        self.vdf_path.symlink_to(real_vdf)
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+        self.vdf_path.unlink()
+        self.write_vdf(self.sample_vdf())
+        real_reg = self.root / "real.reg"
+        real_reg.write_text(self.reg_path.read_text())
+        self.reg_path.unlink()
+        self.reg_path.symlink_to(real_reg)
+        self.assertFalse(MOD.can_skip_install_script(self.cmd, self.env))
+
+    def test_opt_out_env_disables_skip(self):
+        self.write_vdf(self.sample_vdf())
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        for var in ("AURORA_SKIP_SATISFIED_INSTALLSCRIPT", "FEX_SKIP_SATISFIED_INSTALLSCRIPT"):
+            with self.subTest(var=var):
+                env = dict(self.env, **{var: "0"})
+                self.assertFalse(MOD.can_skip_install_script(self.cmd, env))
+
+    def test_cli_skips_satisfied_installscript_without_exec(self):
+        self.write_vdf(self.sample_vdf())
+        self.write_reg('[Software\\\\Valve\\\\Steam\\\\Apps\\\\999999]\n"VCRedist"=dword:00000001\n')
+        marker = self.root / "should_not_run"
+        fake_cmd = self.root / "fake-launcher"
+        fake_cmd.write_text(f"#!/bin/sh\necho ran > {marker}\nexit 99\n")
+        fake_cmd.chmod(0o755)
+        proc = subprocess.run(
+            [str(TOOL), str(fake_cmd), "run", "--", "iscriptevaluator.exe", self.vdf_rel],
+            env=dict(self.env, PATH=os.environ["PATH"]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
