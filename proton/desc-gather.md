@@ -10,4 +10,6 @@ It applies independently of `vkd3d-borealis-queues.patch` and `vkd3d-mutable-nul
 
 For a resource gather with 128-byte typed descriptors and 32-byte raw descriptors, the descriptor-buffer path decodes the destination once. Each source can belong to a different heap. Its set mask selects which banks to copy, preserving the other bank. Each destination slot also receives the source view, type metadata and raw address, including zero when a null descriptor replaces a buffer.
 
+When a range copy breaks down into a single resource descriptor, the same split layout lets a shader-visible destination use the two known bank strides directly. This skips general descriptor preparation for that slot. The mask, metadata and raw address follow the same rules as a multi-source gather. CPU-only destinations keep the general single-copy path. This does not change `CopyDescriptorsSimple`.
+
 Samplers, other strides, embedded descriptors, single mutable sets that also hold raw SSBOs and layouts with buffer offset tables keep their existing paths. The selection uses the device's bindless flags and reported strides. No configuration change is needed.
