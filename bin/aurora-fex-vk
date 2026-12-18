@@ -285,6 +285,22 @@ def _strip_incompatible_layers(layers_value):
     return ":".join(kept)
 
 
+def _merge_vkd3d_config(env):
+    """Ensure force_host_cached in VKD3D_CONFIG on Apple Silicon UMA unless opted out."""
+    if env.get("AURORA_VKD3D_FORCE_HOST_CACHED") == "0":
+        return
+    if "VKD3D_CONFIG" not in env:
+        env["VKD3D_CONFIG"] = "force_host_cached"
+        return
+    raw = env["VKD3D_CONFIG"].strip()
+    if not raw:
+        return
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if "force_host_cached" in tokens or "no_force_host_cached" in tokens:
+        return
+    env["VKD3D_CONFIG"] = f"{raw},force_host_cached"
+
+
 def prepare_launch_env(cmd, env, *, force_no_thunks=False, host_root=Path("/"), home=None):
     """Build the environment for launching a FEX-emulated Steam command."""
     out = dict(env)
@@ -340,6 +356,12 @@ def prepare_launch_env(cmd, env, *, force_no_thunks=False, host_root=Path("/"), 
             out["PRESSURE_VESSEL_GRAPHICS_PROVIDER"] = str(provider_dir)
 
     out.setdefault("FEX_PROFILESTATS", "0")
+    out.setdefault("FEX_DISABLETELEMETRY", "1")
+    out.setdefault("PRESSURE_VESSEL_GENERATE_LOCALES", "0")
+    out.setdefault("PROTON_USE_XALIA", "0")
+    out.setdefault("PROTON_ENABLE_NVAPI", "0")
+    out.setdefault("MESA_VK_WSI_PRESENT_MODE", "mailbox")
+    _merge_vkd3d_config(out)
 
     fex_config = out.get("STEAM_COMPAT_FEX_CONFIG", "")
     thunks_available = fex_vulkan_thunks_available(fex_dir, out)
@@ -387,6 +409,8 @@ def usage():
         "  AURORA_FEX_VK_KEEP_VALVE_LAYERS=1  Keep Valve x86/fossilize Vulkan layers.\n"
         "  AURORA_FEX_VK_HOST_ICD=PATH        Override host ARM64 Borealis ICD JSON.\n"
         "  AURORA_FEX_VK_STATE_DIR=DIR        Override generated manifest directory.\n"
+        "  AURORA_VKD3D_FORCE_HOST_CACHED=0   Do not add force_host_cached to VKD3D_CONFIG.\n"
+        "  MESA_VK_WSI_PRESENT_MODE=MODE      Override default mailbox WSI present mode.\n"
         "  FEX_PROFILESTATS=1                 Keep FEX per-thread SHM ProfileStats on."
     )
 

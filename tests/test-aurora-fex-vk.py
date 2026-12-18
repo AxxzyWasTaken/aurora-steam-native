@@ -157,8 +157,43 @@ class FexVkTest(unittest.TestCase):
         self.assertIn(str(self.state_dir), new_env["PRESSURE_VESSEL_FILESYSTEMS_RO"].split(":"))
         self.assertEqual(new_env["STEAM_COMPAT_FEX_CONFIG"], "TSOEnabled:1,ThunksDB_Vulkan:1")
         self.assertEqual(new_env["FEX_PROFILESTATS"], "0")
+        self.assertEqual(new_env["FEX_DISABLETELEMETRY"], "1")
+        self.assertEqual(new_env["PRESSURE_VESSEL_GENERATE_LOCALES"], "0")
+        self.assertEqual(new_env["PROTON_USE_XALIA"], "0")
+        self.assertEqual(new_env["PROTON_ENABLE_NVAPI"], "0")
+        self.assertEqual(new_env["MESA_VK_WSI_PRESENT_MODE"], "mailbox")
+        self.assertEqual(new_env["VKD3D_CONFIG"], "force_host_cached")
         self.assertEqual(new_env["VK_INSTANCE_LAYERS"], "VK_LAYER_USER_custom")
         self.assertEqual(new_env["ENABLE_VK_LAYER_VALVE_steam_fossilize_1"], "0")
+
+    def test_launch_perf_defaults_preserve_caller_overrides(self):
+        self.install_host_icd("aurora")
+        self.install_fex_thunks()
+        env = self.base_env(
+            FEX_DISABLETELEMETRY="0",
+            PRESSURE_VESSEL_GENERATE_LOCALES="1",
+            PROTON_USE_XALIA="1",
+            PROTON_ENABLE_NVAPI="1",
+            MESA_VK_WSI_PRESENT_MODE="fifo",
+            VKD3D_CONFIG="dxr",
+        )
+        new_env, _ = MOD.prepare_launch_env(self.fex_cmd(), env, host_root=self.host_root)
+        self.assertEqual(new_env["FEX_DISABLETELEMETRY"], "0")
+        self.assertEqual(new_env["PRESSURE_VESSEL_GENERATE_LOCALES"], "1")
+        self.assertEqual(new_env["PROTON_USE_XALIA"], "1")
+        self.assertEqual(new_env["PROTON_ENABLE_NVAPI"], "1")
+        self.assertEqual(new_env["MESA_VK_WSI_PRESENT_MODE"], "fifo")
+        self.assertEqual(new_env["VKD3D_CONFIG"], "dxr,force_host_cached")
+
+        # Opt-outs for VKD3D_CONFIG force_host_cached.
+        for opt_env, expected in (
+            (self.base_env(VKD3D_CONFIG=""), ""),
+            (self.base_env(VKD3D_CONFIG="force_host_cached,dxr"), "force_host_cached,dxr"),
+            (self.base_env(VKD3D_CONFIG="no_force_host_cached"), "no_force_host_cached"),
+            (self.base_env(AURORA_VKD3D_FORCE_HOST_CACHED="0"), None),
+        ):
+            res, _ = MOD.prepare_launch_env(self.fex_cmd(), opt_env, host_root=self.host_root)
+            self.assertEqual(res.get("VKD3D_CONFIG"), expected)
 
     def test_no_thunks_keeps_layers_and_does_not_enable_thunks(self):
         self.install_host_icd("aurora")

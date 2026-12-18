@@ -15,7 +15,7 @@ LOOP = Path(__file__).parents[1] / "libexec/steam-native4k-launch-loop.sh"
 class LaunchEnvironment(unittest.TestCase):
     def run_loop(self, provider_exists=True, caller_provider=None, soft_nofile=None, launcher_from_path=False,
                  libpng=None, caller_preload=None, beta=None, extra_args=(), sdk64_present=False,
-                 fex_profilestats=None, expect_rc=0):
+                 fex_profilestats=None, extra_env=None, expect_rc=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             steam = root / "steam/steamrtarm64/steam"
@@ -35,6 +35,11 @@ class LaunchEnvironment(unittest.TestCase):
             launcher.write_text("#!/bin/bash\n{ echo \"nofile=$(ulimit -Sn) $(ulimit -Hn)\";"
                                 " echo \"provider=${STEAM_COMPAT_GRAPHICS_PROVIDER-<unset>}\";"
                                 " echo \"fex_profilestats=${FEX_PROFILESTATS-<unset>}\";"
+                                " echo \"fex_disabletelemetry=${FEX_DISABLETELEMETRY-<unset>}\";"
+                                " echo \"pv_locales=${PRESSURE_VESSEL_GENERATE_LOCALES-<unset>}\";"
+                                " echo \"proton_xalia=${PROTON_USE_XALIA-<unset>}\";"
+                                " echo \"proton_nvapi=${PROTON_ENABLE_NVAPI-<unset>}\";"
+                                " echo \"vkd3d_config=${VKD3D_CONFIG-<unset>}\";"
                                 " echo \"launcher=${AURORA_USERPAGES_LAUNCHER-<unset>}\";"
                                 " echo \"launcher_preload=${LD_PRELOAD-<unset>}\"; } > \"$REPORT\"\n"
                                 "shift\nexec \"$@\"\n")
@@ -72,6 +77,8 @@ class LaunchEnvironment(unittest.TestCase):
                 env["AURORA_STEAM_BETA"] = beta
             if fex_profilestats is not None:
                 env["FEX_PROFILESTATS"] = fex_profilestats
+            if extra_env:
+                env.update(extra_env)
             if launcher_from_path:
                 # No caller choice: the loop must find `userpages` on PATH and export it itself.
                 bindir = root / "bin"; bindir.mkdir()
@@ -160,6 +167,37 @@ class LaunchEnvironment(unittest.TestCase):
         self.assertEqual(default_values["fex_profilestats"], "0")
         opt_in_values, _, _, _ = self.run_loop(fex_profilestats="1")
         self.assertEqual(opt_in_values["fex_profilestats"], "1")
+
+    def test_uma_slr4_and_proton_defaults_and_overrides(self):
+        default_values, _, _, _ = self.run_loop()
+        self.assertEqual(default_values["fex_disabletelemetry"], "1")
+        self.assertEqual(default_values["pv_locales"], "0")
+        self.assertEqual(default_values["proton_xalia"], "0")
+        self.assertEqual(default_values["proton_nvapi"], "0")
+        self.assertEqual(default_values["vkd3d_config"], "force_host_cached")
+
+        overridden, _, _, _ = self.run_loop(extra_env={
+            "FEX_DISABLETELEMETRY": "0",
+            "PRESSURE_VESSEL_GENERATE_LOCALES": "1",
+            "PROTON_USE_XALIA": "1",
+            "PROTON_ENABLE_NVAPI": "1",
+            "VKD3D_CONFIG": "dxr,nodxr12",
+        })
+        self.assertEqual(overridden["fex_disabletelemetry"], "0")
+        self.assertEqual(overridden["pv_locales"], "1")
+        self.assertEqual(overridden["proton_xalia"], "1")
+        self.assertEqual(overridden["proton_nvapi"], "1")
+        self.assertEqual(overridden["vkd3d_config"], "dxr,nodxr12,force_host_cached")
+
+        # Already present, empty opt-out, no_force_host_cached, and kill switch are respected.
+        dedup, _, _, _ = self.run_loop(extra_env={"VKD3D_CONFIG": "dxr,force_host_cached"})
+        self.assertEqual(dedup["vkd3d_config"], "dxr,force_host_cached")
+        empty_optout, _, _, _ = self.run_loop(extra_env={"VKD3D_CONFIG": ""})
+        self.assertEqual(empty_optout["vkd3d_config"], "")
+        neg_optout, _, _, _ = self.run_loop(extra_env={"VKD3D_CONFIG": "no_force_host_cached"})
+        self.assertEqual(neg_optout["vkd3d_config"], "no_force_host_cached")
+        kill_optout, _, _, _ = self.run_loop(extra_env={"AURORA_VKD3D_FORCE_HOST_CACHED": "0"})
+        self.assertEqual(kill_optout["vkd3d_config"], "<unset>")
 
 
 if __name__ == "__main__":
