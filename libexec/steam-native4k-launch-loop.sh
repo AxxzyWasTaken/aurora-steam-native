@@ -31,6 +31,27 @@ fi
 # game by default. Keep it off unless the caller opts in with FEX_PROFILESTATS=1,
 # matching proton/aurora-proton.
 export FEX_PROFILESTATS=${FEX_PROFILESTATS-0}
+# Disable FEX runtime telemetry and SLR4 per-launch locale regeneration by
+# default (keeps SteamLinuxRuntime_4 startup under 1s), and skip NVAPI/Xalia
+# Proton helpers that have no benefit on Apple Silicon. Callers override any
+# of these by exporting them beforehand.
+export FEX_DISABLETELEMETRY=${FEX_DISABLETELEMETRY-1}
+export PRESSURE_VESSEL_GENERATE_LOCALES=${PRESSURE_VESSEL_GENERATE_LOCALES-0}
+export PROTON_USE_XALIA=${PROTON_USE_XALIA-0}
+export PROTON_ENABLE_NVAPI=${PROTON_ENABLE_NVAPI-0}
+# Apple Silicon uses unified coherent memory (UMA): keep vkd3d-proton host
+# allocations cached unless the caller opted out (VKD3D_CONFIG="" or
+# AURORA_VKD3D_FORCE_HOST_CACHED=0 or no_force_host_cached).
+if [ "${AURORA_VKD3D_FORCE_HOST_CACHED:-1}" != 0 ]; then
+ if [[ ! ${VKD3D_CONFIG+x} ]]; then
+  export VKD3D_CONFIG=force_host_cached
+ elif [ -n "$VKD3D_CONFIG" ]; then
+  case ",$VKD3D_CONFIG," in
+   *,force_host_cached,*|*,no_force_host_cached,*) ;;
+   *) export VKD3D_CONFIG="$VKD3D_CONFIG,force_host_cached" ;;
+  esac
+ fi
+fi
 # steamclient.so, steamui.so and the other client modules link a private libpng
 # 1.6.37 and export its symbols. Steam's bundled SDL3_image loads the host's
 # libpng16.so.16 for the client's PNG images, and calls inside that library then
