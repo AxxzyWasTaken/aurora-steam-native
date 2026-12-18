@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Aurora Silicon contributors
+"""Launch a game with heterogeneous Apple Silicon Super/Performance core thread pinning.
+
+Spawns libexec/aurora-core-pinner watching this process PID before execing the
+wrapped command in place (preserving the exact PID). Exits automatically when
+the launched process tree exits. No-op on homogeneous CPUs or when
+AURORA_CORE_PIN=0 is set.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+
+def _pinner_script_path():
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[1] / "libexec" / "aurora-core-pinner",
+        here.with_name("aurora-core-pinner"),
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def _load_pinner_module(pinner_path):
+    loader = importlib.machinery.SourceFileLoader("aurora_core_pinner", str(pinner_path))
+    spec = importlib.util.spec_from_loader("aurora_core_pinner", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def usage():
+    print(
+        "Usage: aurora-core-pin [--] COMMAND [ARGS...]\n"
+        "       aurora-core-pin --check\n\n"
+        "Steam Launch Options examples:\n"
+        "  aurora-core-pin %command%\n"
+        "  aurora-core-pin aurora-fex-vk %command%\n\n"
+        "Options:\n"
+        "  --check      Inspect discovered Super/Performance CPU frequency tiers.\n"
+        "  -h, --help   Show this help message.\n\n"
+        "Environment:\n"
+        "  AURORA_CORE_PIN=0  Disable core pinning and exec COMMAND directly."
+    )
+
+
+def run_check(env, sysfs_cpu_root=None):
+    pinner_path = _pinner_script_path()
+    if not pinner_path.is_file():
+        print(f"pinner: missing ({pinner_path})", file=sys.stderr)
+        return 1
+    mod = _load_pinner_module(pinner_path)
+    root = Path(sysfs_cpu_root) if sysfs_cpu_root is not None else mod.DEFAULT_SYSFS_CPU_ROOT
+    tiers = mod.discover_cpu_tiers(sysfs_cpu_root=root)
+    if env.get("AURORA_CORE_PIN") == "0":
+        print("status: disabled (AURORA_CORE_PIN=0)")
+        return 0
+    if tiers is None:
+        print("status: no-op (homogeneous or fewer than 4 cores per tier)")
+        return 0
+    super_cpus, perf_cpus = tiers
+    print("status: active")
+    print(f"super_cpus: {','.join(str(c) for c in sorted(super_cpus))}")
+    print(f"perf_cpus: {','.join(str(c) for c in sorted(perf_cpus))}")
+    print(f"pinner: {pinner_path}")
+    return 0
+
+
+def maybe_spawn_pinner(env, parent_pid=None, *, pinner_path=None, sysfs_cpu_root=None, popen=subprocess.Popen):
+    """Spawn libexec/aurora-core-pinner if enabled and CPU tiers are heterogeneous."""
+    if env.get("AURORA_CORE_PIN") == "0":
+        return None
+    script = Path(pinner_path) if pinner_path is not None else _pinner_script_path()
+    if not script.is_file():
+        return None
+    try:
+        mod = _load_pinner_module(script)
+        root = Path(sysfs_cpu_root) if sysfs_cpu_root is not None else mod.DEFAULT_SYSFS_CPU_ROOT
+        if mod.discover_cpu_tiers(sysfs_cpu_root=root) is None:
+            return None
+    except Exception:
+        return None
+
+    pid = os.getpid() if parent_pid is None else parent_pid
+    try:
+        return popen(
+            [sys.executable, "-B", str(script), str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        return None
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    check_mode = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help"):
+            usage()
+            return 0
+        if arg == "--check":
+            check_mode = True
+            i += 1
+        elif arg == "--":
+            i += 1
+            break
+        else:
+            break
+
+    if check_mode:
+        return run_check(os.environ)
+
+    cmd = args[i:]
+    if not cmd:
+        usage()
+        return 2
+
+    maybe_spawn_pinner(os.environ)
+    os.execvpe(cmd[0], cmd, os.environ)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -87,6 +87,16 @@ and enable FEX Vulkan thunks without modifying Valve's `FEX-Emu` files. See
 `docs/fex-vulkan-thunks.md` for details and `aurora-fex-vk --check` to inspect
 readiness.
 
+## Heterogeneous core pinner
+
+On heterogeneous Apple Silicon CPUs with distinct Super and Performance core
+frequency tiers, prefix Steam Launch Options with `aurora-core-pin %command%`
+(or `aurora-core-pin aurora-fex-vk %command%`) to pin critical game/render
+threads to Super cores and spinning worker pools to Performance cores while
+leaving shader precompile threads unpinned across all cores. Set
+`AURORA_CORE_PIN=0` to disable, or run `aurora-core-pin --check` to inspect
+detected tiers. See `docs/heterogeneous-core-pinner.md` for details.
+
 ## Aurora Play
 
 `aurora-play` (installed next to `steam-native4k`) is a small GTK 4 launcher

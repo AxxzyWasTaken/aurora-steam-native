@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Aurora Silicon contributors
+"""Pin latency-critical game/render threads to top-frequency Super cores and
+spinning worker pools to lower-frequency Performance cores on heterogeneous
+Apple Silicon CPUs, leaving shader precompile threads unpinned across all cores.
+
+Scoped strictly to descendant processes of the given parent PID, caching
+(tid, comm) pairs for near-zero CPU overhead and exiting automatically when
+parent_pid terminates.
+"""
+import argparse
+import os
+import signal
+import sys
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+
+DEFAULT_SYSFS_CPU_ROOT = Path("/sys/devices/system/cpu")
+DEFAULT_PROC_ROOT = Path("/proc")
+MIN_TIER_CORES = 4
+
+CRITICAL_THREADS = frozenset({
+    "GameThread",
+    "RenderThread 0",
+    "RHIThread",
+    "RHISubmissionTh",
+    "RHIInterruptThr",
+    "vkd3d_queue",
+    "vkd3d_fence",
+    "AudioMixerRende",
+})
+BACKGROUND_THREADS = frozenset({
+    "Background Work",
+    "Foreground Work",
+    "FChunkCacheWork",
+    "wine_threadpool",
+})
+
+
+def discover_cpu_tiers(sysfs_cpu_root=DEFAULT_SYSFS_CPU_ROOT, min_tier_cores=MIN_TIER_CORES):
+    """Discover (super_cpus, perf_cpus) from cpufreq cpuinfo_max_freq.
+
+    Returns None on homogeneous systems, when cpufreq is unavailable, or when
+    either frequency tier has fewer than min_tier_cores CPUs.
+    """
+    freqs = {}
+    try:
+        entries = list(Path(sysfs_cpu_root).iterdir())
+    except OSError:
+        return None
+
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("cpu"):
+            continue
+        suffix = name[3:]
+        if not suffix.isdigit():
+            continue
+        freq_path = entry / "cpufreq" / "cpuinfo_max_freq"
+        try:
+            freq = int(freq_path.read_text(encoding="ascii").strip())
+        except (OSError, ValueError):
+            continue
+        if freq > 0:
+            freqs[int(suffix)] = freq
+
+    if not freqs:
+        return None
+
+    max_freq = max(freqs.values())
+    super_cpus = {cpu for cpu, freq in freqs.items() if freq == max_freq}
+    perf_cpus = {cpu for cpu, freq in freqs.items() if freq < max_freq}
+    if len(super_cpus) < min_tier_cores or len(perf_cpus) < min_tier_cores:
+        return None
+    return super_cpus, perf_cpus
+
+
+def classify_thread(comm):
+    """Return 'super', 'perf', or None (leave unpinned across all cores)."""
+    if comm in CRITICAL_THREADS:
+        return "super"
+    if comm in BACKGROUND_THREADS:
+        return "perf"
+    return None
+
+
+def _parse_stat_state_and_ppid(stat_text):
+    """Parse (state, ppid) from /proc/<pid>/stat, safely handling spaces/parens in comm."""
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1:].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def is_pid_alive(pid, proc_root=DEFAULT_PROC_ROOT):
+    """Return True while pid exists and is not a zombie."""
+    proc_path = Path(proc_root)
+    if proc_path == DEFAULT_PROC_ROOT:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+    stat_path = proc_path / str(pid) / "stat"
+    try:
+        parsed = _parse_stat_state_and_ppid(stat_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+    if parsed is None:
+        return False
+    return parsed[0] != "Z"
+
+
+def descendant_pids(root_pid, proc_root=DEFAULT_PROC_ROOT, exclude_pid=None):
+    """Return the set of root_pid and all its live descendant PIDs from proc_root."""
+    proc_path = Path(proc_root)
+    children = defaultdict(list)
+    live_pids = set()
+
+    try:
+        entries = list(proc_path.iterdir())
+    except OSError:
+        return set()
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parsed = _parse_stat_state_and_ppid(stat_text)
+        if parsed is None or parsed[0] == "Z":
+            continue
+        live_pids.add(pid)
+        children[parsed[1]].append(pid)
+
+    if root_pid not in live_pids:
+        return set()
+
+    result = set()
+    queue = deque([root_pid])
+    while queue:
+        cur = queue.popleft()
+        if cur in result:
+            continue
+        if exclude_pid is not None and cur == exclude_pid:
+            continue
+        result.add(cur)
+        for child in children.get(cur, ()):
+            if child not in result:
+                queue.append(child)
+    return result
+
+
+def pin_descendants_once(
+    root_pid,
+    super_cpus,
+    perf_cpus,
+    pinned_cache,
+    *,
+    proc_root=DEFAULT_PROC_ROOT,
+    set_affinity=os.sched_setaffinity,
+    exclude_pid=None,
+):
+    """Scan all threads of root_pid's descendant processes and apply CPU affinity.
+
+    Returns (descendant_count, pinned_action_count). Updates pinned_cache in place
+    and prunes exited TIDs.
+    """
+    proc_path = Path(proc_root)
+    pids = descendant_pids(root_pid, proc_root=proc_path, exclude_pid=exclude_pid)
+    live_tids = set()
+    actions = 0
+
+    for pid in pids:
+        task_dir = proc_path / str(pid) / "task"
+        try:
+            task_entries = list(task_dir.iterdir())
+        except OSError:
+            continue
+        for tid_entry in task_entries:
+            if not tid_entry.name.isdigit():
+                continue
+            tid = int(tid_entry.name)
+            live_tids.add(tid)
+            try:
+                comm = (tid_entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if pinned_cache.get(tid) == comm:
+                continue
+            tier = classify_thread(comm)
+            if tier == "super":
+                try:
+                    set_affinity(tid, super_cpus)
+                    pinned_cache[tid] = comm
+                    actions += 1
+                except OSError:
+                    pass
+            elif tier == "perf":
+                try:
+                    set_affinity(tid, perf_cpus)
+                    pinned_cache[tid] = comm
+                    actions += 1
+                except OSError:
+                    pass
+            else:
+                pinned_cache[tid] = comm
+
+    for old_tid in list(pinned_cache.keys()):
+        if old_tid not in live_tids:
+            del pinned_cache[old_tid]
+
+    return len(pids), actions
+
+
+class _StopPinner(BaseException):
+    """Raised by SIGTERM/SIGINT handler to interrupt time.sleep immediately (PEP 475)."""
+
+
+def run_pinner(
+    parent_pid,
+    *,
+    sysfs_cpu_root=DEFAULT_SYSFS_CPU_ROOT,
+    proc_root=DEFAULT_PROC_ROOT,
+    set_affinity=os.sched_setaffinity,
+    poll_idle=1.5,
+    poll_active=5.0,
+    max_iterations=None,
+    exclude_pid=None,
+):
+    """Main polling loop. Exits automatically when parent_pid terminates."""
+    tiers = discover_cpu_tiers(sysfs_cpu_root=sysfs_cpu_root)
+    if tiers is None:
+        return 0
+    super_cpus, perf_cpus = tiers
+
+    def _handle_signal(_signum, _frame):
+        raise _StopPinner()
+
+    if sys.platform.startswith("linux"):
+        try:
+            signal.signal(signal.SIGTERM, _handle_signal)
+            signal.signal(signal.SIGINT, _handle_signal)
+        except ValueError:
+            pass
+
+    pinned_cache = {}
+    ever_pinned = False
+    iterations = 0
+    if exclude_pid is None:
+        exclude_pid = os.getpid()
+
+    try:
+        while is_pid_alive(parent_pid, proc_root=proc_root):
+            _, actions = pin_descendants_once(
+                parent_pid,
+                super_cpus,
+                perf_cpus,
+                pinned_cache,
+                proc_root=proc_root,
+                set_affinity=set_affinity,
+                exclude_pid=exclude_pid,
+            )
+            if actions > 0:
+                ever_pinned = True
+            iterations += 1
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            interval = poll_active if ever_pinned else poll_idle
+            if interval > 0:
+                time.sleep(interval)
+    except _StopPinner:
+        pass
+
+    return 0
+
+
+def main(argv=None):
+    if os.environ.get("AURORA_CORE_PIN") == "0":
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("parent_pid", type=int, help="Root PID whose descendant game threads to pin")
+    parser.add_argument("--poll-idle", type=float, default=1.5)
+    parser.add_argument("--poll-active", type=float, default=5.0)
+    args = parser.parse_args(argv)
+    if args.parent_pid <= 0:
+        return 2
+    return run_pinner(
+        args.parent_pid,
+        poll_idle=max(0.05, args.poll_idle),
+        poll_active=max(0.05, args.poll_active),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

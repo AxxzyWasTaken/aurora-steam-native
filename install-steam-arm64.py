@@ -328,8 +328,11 @@ def install_launcher(root, prefix, home):
     link_alias(steam_dir / 'sdkarm64', root / 'linuxarm64')
     install_file(HERE / 'bin/steam-native4k', prefix / 'bin/steam-native4k', 0o755)
     install_file(HERE / 'bin/aurora-fex-vk', prefix / 'bin/aurora-fex-vk', 0o755)
+    install_file(HERE / 'bin/aurora-core-pin', prefix / 'bin/aurora-core-pin', 0o755)
     install_file(HERE / 'libexec/steam-native4k-launch-loop.sh',
                  prefix / 'libexec/steam-native4k-launch-loop.sh', 0o755)
+    install_file(HERE / 'libexec/aurora-core-pinner',
+                 prefix / 'libexec/aurora-core-pinner', 0o755)
     apps = prefix / 'share/applications'
     # Desktop sessions do not always have ~/.local/bin on PATH: use the absolute path.
     wrapper = str((prefix / 'bin/steam-native4k').absolute())
