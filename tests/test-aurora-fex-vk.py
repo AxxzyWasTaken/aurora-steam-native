@@ -112,6 +112,143 @@ class FexVkTest(unittest.TestCase):
         self.assertEqual(icd_path, asahi)
         self.assertEqual(slr["ICD"]["library_path"], "/run/interpreter-host/usr/lib64/libvulkan_asahi.so")
 
+    def write_raw_icd(self, filename, library_path, api_version="1.4.370", library_arch=None):
+        icd_dir = self.host_root / "usr/share/vulkan/icd.d"
+        icd_dir.mkdir(parents=True, exist_ok=True)
+        icd_entry = {"api_version": api_version, "library_path": library_path}
+        if library_arch is not None:
+            icd_entry["library_arch"] = library_arch
+        icd_file = icd_dir / filename
+        icd_file.write_text(
+            json.dumps(
+                {
+                    "file_format_version": "1.0.0",
+                    "ICD": icd_entry,
+                }
+            )
+        )
+        return icd_file
+
+    def install_host_lib(self, posix_path):
+        target_lib = self.host_root / posix_path.lstrip("/")
+        target_lib.parent.mkdir(parents=True, exist_ok=True)
+        target_lib.write_bytes(b"fake-so")
+        return target_lib
+
+    def test_discovers_debian_icd_and_resolves_bare_soname(self):
+        icd = self.write_raw_icd("aurora_icd.json", "libvulkan_aurora.so")
+        host_lib = self.install_host_lib("/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so")
+
+        icd_path, lib_path, slr = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, icd)
+        self.assertEqual(lib_path, host_lib)
+        self.assertEqual(
+            slr["ICD"]["library_path"],
+            "/run/interpreter-host/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so",
+        )
+        self.assertEqual(slr["ICD"]["library_arch"], "64")
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = MOD.run_check({}, host_root=self.host_root)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"host_icd: {icd}", out.getvalue())
+        self.assertIn(f"host_lib: {host_lib}", out.getvalue())
+        self.assertIn(
+            "slr_lib: /run/interpreter-host/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so",
+            out.getvalue(),
+        )
+
+    def test_icd_candidate_and_bare_soname_search_precedence(self):
+        # Bare soname searches /usr/lib/aarch64-linux-gnu, /usr/lib64, then /usr/lib.
+        asahi_icd = self.write_raw_icd("asahi_icd.json", "libvulkan_asahi.so")
+        lib_usr = self.install_host_lib("/usr/lib/libvulkan_asahi.so")
+        icd_path, lib_path, slr = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, asahi_icd)
+        self.assertEqual(lib_path, lib_usr)
+        self.assertEqual(slr["ICD"]["library_path"], "/run/interpreter-host/usr/lib/libvulkan_asahi.so")
+
+        lib_64 = self.install_host_lib("/usr/lib64/libvulkan_asahi.so")
+        _, lib_path, _ = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(lib_path, lib_64)
+
+        lib_multiarch = self.install_host_lib("/usr/lib/aarch64-linux-gnu/libvulkan_asahi.so")
+        _, lib_path, _ = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(lib_path, lib_multiarch)
+
+        # Unqualified aurora_icd.json takes precedence over asahi_icd.json when its lib exists,
+        # and .aarch64.json takes precedence over unqualified .json.
+        aurora_unqual = self.write_raw_icd("aurora_icd.json", "libvulkan_aurora.so")
+        self.install_host_lib("/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so")
+        icd_path, _, _ = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, aurora_unqual)
+
+        aurora_arch = self.install_host_icd("aurora")
+        icd_path, _, _ = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, aurora_arch)
+
+    def test_rejects_relative_traversal_and_unsafe_library_paths(self):
+        # Create files at traversed locations so acceptance cannot hide behind missing files.
+        self.install_host_lib("/usr/lib/libvulkan_aurora.so")
+        self.install_host_lib("/usr/lib/aarch64-linux-gnu/libvulkan_aurora.so")
+        self.install_host_lib("/etc/libvulkan_aurora.so")
+
+        for bad_path in (
+            "../libvulkan_aurora.so",
+            "./libvulkan_aurora.so",
+            "aarch64-linux-gnu/libvulkan_aurora.so",
+            "..",
+            ".",
+            "",
+            "..\\libvulkan_aurora.so",
+            "/usr/lib64/../../etc/libvulkan_aurora.so",
+            "libvulkan_aurora.so\x00",
+        ):
+            with self.subTest(library_path=bad_path):
+                self.write_raw_icd("aurora_icd.json", bad_path)
+                with self.assertRaises(ValueError):
+                    MOD.load_host_icd({}, host_root=self.host_root)
+
+        self.write_raw_icd("aurora_icd.json", "../libvulkan_aurora.so")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = MOD.run_check({}, host_root=self.host_root)
+        self.assertEqual(rc, 1)
+        self.assertIn("host_icd: error", err.getvalue())
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _, info = MOD.prepare_launch_env(self.fex_cmd(), self.base_env(), host_root=self.host_root)
+        self.assertFalse(info["active"])
+        self.assertEqual(info["reason"], "invalid-host-icd")
+
+    def test_missing_bare_soname_fails_closed(self):
+        self.write_raw_icd("aurora_icd.json", "libvulkan_aurora.so")
+        # Non-aarch64 multiarch dirs and directories matching the soname must not be accepted.
+        self.install_host_lib("/usr/lib/x86_64-linux-gnu/libvulkan_aurora.so")
+        (self.host_root / "usr/lib/aarch64-linux-gnu/libvulkan_aurora.so").mkdir(parents=True)
+
+        self.assertIsNone(MOD.load_host_icd({}, host_root=self.host_root))
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = MOD.run_check({}, host_root=self.host_root)
+        self.assertEqual(rc, 1)
+        self.assertIn("host_icd: missing", err.getvalue())
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            _, info = MOD.prepare_launch_env(self.fex_cmd(), self.base_env(), host_root=self.host_root)
+        self.assertFalse(info["active"])
+        self.assertEqual(info["reason"], "no-host-icd")
+
+        # Stale aurora_icd.json with missing soname still falls back to a valid asahi_icd.json.
+        asahi_icd = self.write_raw_icd("asahi_icd.json", "libvulkan_asahi.so")
+        asahi_lib = self.install_host_lib("/usr/lib/aarch64-linux-gnu/libvulkan_asahi.so")
+        icd_path, lib_path, _ = MOD.load_host_icd({}, host_root=self.host_root)
+        self.assertEqual(icd_path, asahi_icd)
+        self.assertEqual(lib_path, asahi_lib)
+
     def test_derives_manifests_outside_fex_dir_and_enables_thunks(self):
         self.install_host_icd("asahi")
         self.install_fex_thunks()

@@ -27,6 +27,13 @@ from pathlib import Path
 HOST_ICD_CANDIDATES = (
     "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
     "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+    "/usr/share/vulkan/icd.d/aurora_icd.json",
+    "/usr/share/vulkan/icd.d/asahi_icd.json",
+)
+HOST_LIB_SEARCH_DIRS = (
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
 )
 SLR_GUEST_ICDS = (
     "/usr/lib/pressure-vessel/overrides/share/vulkan/icd.d/aurora_icd.x86_64.json",
@@ -71,6 +78,40 @@ def _host_path(host_root, posix_path):
     return host_root / posix_path.lstrip("/")
 
 
+def _resolve_host_library_path(candidate, library_path, host_root):
+    if not isinstance(library_path, str) or not library_path or "\x00" in library_path:
+        raise ValueError(
+            f"{candidate}: ICD.library_path must be an absolute path or bare library filename"
+        )
+    if library_path.startswith("/"):
+        normalized = os.path.normpath(library_path)
+        if normalized.startswith(("/lib64/", "/lib/")):
+            usr_variant = "/usr" + normalized
+            if _host_path(host_root, usr_variant).is_file():
+                normalized = usr_variant
+        if not normalized.startswith("/usr/"):
+            raise ValueError(
+                f"{candidate}: ICD.library_path {library_path!r} is not under /usr"
+            )
+        host_lib = _host_path(host_root, normalized)
+        if not host_lib.is_file():
+            return None
+        return normalized, host_lib
+
+    if "/" in library_path or "\\" in library_path or library_path in (".", ".."):
+        raise ValueError(
+            f"{candidate}: ICD.library_path {library_path!r} must be an absolute path or bare library filename"
+        )
+
+    for search_dir in HOST_LIB_SEARCH_DIRS:
+        normalized = f"{search_dir}/{library_path}"
+        host_lib = _host_path(host_root, normalized)
+        if host_lib.is_file():
+            return normalized, host_lib
+
+    return None
+
+
 def load_host_icd(env, host_root=Path("/")):
     """Locate the host ARM64 Borealis Vulkan ICD and build its SLR4 manifest."""
     override = env.get("AURORA_FEX_VK_HOST_ICD", "").strip()
@@ -86,23 +127,10 @@ def load_host_icd(env, host_root=Path("/")):
         icd = data.get("ICD")
         if not isinstance(icd, dict):
             raise ValueError(f"{candidate}: missing ICD object")
-        library_path = icd.get("library_path")
-        if not isinstance(library_path, str) or not library_path.startswith("/"):
-            raise ValueError(f"{candidate}: ICD.library_path must be an absolute path")
-
-        normalized = os.path.normpath(library_path)
-        if normalized.startswith(("/lib64/", "/lib/")):
-            usr_variant = "/usr" + normalized
-            if _host_path(host_root, usr_variant).exists():
-                normalized = usr_variant
-        if not normalized.startswith("/usr/"):
-            raise ValueError(
-                f"{candidate}: ICD.library_path {library_path!r} is not under /usr"
-            )
-
-        host_lib = _host_path(host_root, normalized)
-        if not host_lib.exists():
+        resolved = _resolve_host_library_path(candidate, icd.get("library_path"), host_root)
+        if resolved is None:
             continue
+        normalized, host_lib = resolved
 
         slr_icd_entry = {
             "library_path": "/run/interpreter-host" + normalized,
