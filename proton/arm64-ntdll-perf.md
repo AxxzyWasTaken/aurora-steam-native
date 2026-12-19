@@ -121,14 +121,23 @@ or `wine-uninterrupted-section-abort.patch`.
 
 ### Staging status and build wiring
 
-As with the other carried `proton/*.patch` queues in this repository
-(`proton/borealis-vkd3d-perf.md`, `proton/uninterrupted-section-abort.md`),
-these files serve as the staging area consumed by external GE-Proton11-16
-packaging and `aurora-proton` builds rather than being built directly by
-`aurora-steam-native`. `proton/build-guarded-ntdll.sh` and
-`proton/guarded-proton-source-lock.json` remain pinned to GE-Proton11-7's SVE
-payload guard lock untouched until that guarded build lock is bumped to
-GE-Proton11-16.
+No distribution package applies these seven patches yet. `aurora-proton` on
+ALARM, Fedora and NixOS rebuilds GE-Proton's Unix-side `ntdll.so` with only
+`wine-arm64-sve-payload-guard.patch` (as `wine-sve-guard.patch`). It keeps GE's
+PE-side `ntdll.dll` unchanged, so games run GE-Proton's stock ntdll paths.
+
+The patches split by side:
+
+- Unix side (a `ntdll.so` rebuild): `wine-arm64-slim-syscall-dispatcher.patch`,
+  `wine-arm64-alert-futex.patch`, `wine-arm64-alert-adaptive-spin.patch` and
+  `wine-ntdll-virtual-query-seqlock.patch`.
+- PE side (an ARM64X `ntdll.dll` rebuild): `wine-arm64-el0-qpc.patch`,
+  `wine-arm64-futex-queue-fast-wake.patch` and
+  `wine-ntdll-unwind-seqlock-cache.patch`.
+
+`proton/build-guarded-ntdll.sh` and `proton/guarded-proton-source-lock.json`
+remain pinned to GE-Proton11-7's SVE payload guard lock until that lock is
+bumped.
 
 ## Evidence
 
